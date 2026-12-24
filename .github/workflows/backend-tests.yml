@@ -1,0 +1,23 @@
+name: Backend policy tests
+on:
+  push:
+    paths:
+      - 'backend/**'
+      - '.github/workflows/backend-tests.yml'
+  pull_request:
+    paths:
+      - 'backend/**'
+      - '.github/workflows/backend-tests.yml'
+permissions:
+  contents: read
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run dependency-free workspace policy tests
+        working-directory: backend
+        run: |
+          python3 --version
+          python3 -m unittest discover -s tests -v
