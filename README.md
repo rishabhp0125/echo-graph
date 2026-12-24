@@ -4,7 +4,7 @@
 
 EchoGraph is a planned music intelligence workspace for finding, analyzing, and understanding the evolution of musicians' authorized recordings. It combines a searchable audio archive, non-destructive recording version history, musical comparison, relationship graphs, and optional grounded AI assistance.
 
-> **Current status: setup verified; implementation authorized upon merge of the verified unlock PR. No feature implementation or deployment yet.** This repository contains approved product decisions and development planning, not a working application or deployed service. Do not represent planned capabilities as shipped.
+> **Current status: development in progress.** Setup is verified and the first workspace authorization and persistent API foundations are under development. No deployed service or complete user workflow yet; planned features are not shipped.
 
 ## Intended experience
 
@@ -25,6 +25,12 @@ The product is universal across musical styles, with additional support for Indi
 - [Acceptance criteria](docs/ACCEPTANCE.md)
 - [Development workflow](docs/WORKFLOW.md)
 - [Agent instructions](AGENTS.md)
+
+## Backend development
+
+Python 3.12 and PostgreSQL 17 are used for the workspace API foundation. Install dependencies from `backend/requirements.txt` in an isolated environment. Use only a disposable local database for development and tests. Apply `backend/migrations/001_workspaces.sql` using `psql -v ON_ERROR_STOP=1 -f backend/migrations/001_workspaces.sql` with the disposable connection configured separately (never put credentials in command history or Git).
+
+From `backend`, run `python -m unittest discover -s tests -v` (database integration tests require `TEST_DATABASE_URL` targeting the disposable `echograph_test` database). For service startup, set `DATABASE_URL`, `SUPABASE_URL`, and `SUPABASE_ANON_KEY` via the environment or authorized secure secret inputs; run `uvicorn echograph.main:create_app_from_env --factory`. For a remote PostgreSQL connection, use `postgresql+psycopg://` with `sslmode=verify-full` and the provider's trusted CA configuration. No production migration or deployment is performed automatically. Supabase Auth identity is resolved server-side; workspace permissions are scoped to authoritative membership. A browser login flow, uploads and retrieval are still pending.
 
 ## Constraints and attribution
 
