@@ -2,12 +2,14 @@
 
 ## Setup readiness gate (no product features)
 
-- [ ] Dedicated repository and development chat/workspace are actually created, with source-of-truth docs readable independently.
-- [ ] Initial planning-only change is present remotely and checked against local inventory; genuine actor and dated commit, no simulated history.
-- [ ] Repository read, write/branch/PR permissions and required review flow verified; public files contain no sensitive data.
-- [ ] Unattended executor can access the intended repository, read AGENTS.md, run necessary build/test commands, and report results. Test a read-only or explicitly setup-only action first; do not pretend a task definition proves execution.
-- [ ] Zero-cost provider/compute restrictions and fallback documented; no infrastructure is provisioned or paid service subscribed.
-- [ ] Explicit implementation authorization after readiness is verified.
+- [x] Dedicated repository and development chat/workspace are actually created, with source-of-truth docs readable independently.
+- [x] Initial planning-only change is present remotely and checked against local inventory; genuine actor and dated commit, no simulated history.
+- [x] Repository read, write/branch/PR permissions and required review flow verified; public files contain no sensitive data.
+- [x] Unattended executor can access the intended repository, read AGENTS.md, run necessary build/test commands, and report results. Test a read-only or explicitly setup-only action first; do not pretend a task definition proves execution.
+- [x] Zero-cost provider/compute restrictions and fallback documented; no infrastructure is provisioned or paid service subscribed.
+- [x] Explicit implementation authorization after readiness is verified.
+
+Evidence: [setup verification](SETUP_STATUS.md). Owner authorization is conditional on the verified unlock PR merging. Release-critical tests below remain unchecked.
 
 ## Release-critical acceptance tests (target; all unchecked initially)
 

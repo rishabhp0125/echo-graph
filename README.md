@@ -4,7 +4,7 @@
 
 EchoGraph is a planned music intelligence workspace for finding, analyzing, and understanding the evolution of musicians' authorized recordings. It combines a searchable audio archive, non-destructive recording version history, musical comparison, relationship graphs, and optional grounded AI assistance.
 
-> **Current status: SETUP ONLY — implementation has not started.** This repository contains approved product decisions and development planning, not a working application or deployed service. Do not represent planned capabilities as shipped.
+> **Current status: setup verified; implementation authorized upon merge of the verified unlock PR. No feature implementation or deployment yet.** This repository contains approved product decisions and development planning, not a working application or deployed service. Do not represent planned capabilities as shipped.
 
 ## Intended experience
 

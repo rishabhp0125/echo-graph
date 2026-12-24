@@ -1,6 +1,6 @@
 # Roadmap and task backlog — planning only
 
-**Setup gate:** no development task below may be started until setup is verified and authorized. This four-week outline is proposed, not executed. Prioritized core release precedes advanced extensions. Issue IDs are stable planning labels, not claims of created GitHub issues.
+**Setup gate:** both scheduled preflights passed; development may start only after the verified unlock PR merges and evidence remains valid. See [setup verification](SETUP_STATUS.md). This four-week outline is proposed, not executed. Prioritized core release precedes advanced extensions. Issue IDs are stable planning labels, not claims of created GitHub issues.
 
 | ID | Milestone/task | Scope owner | Dependencies and proof |
 |---|---|---|---|
