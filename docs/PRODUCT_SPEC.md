@@ -1,6 +1,6 @@
 # EchoGraph — finalized product specification
 
-Status: approved design, **setup-only lock**. All 41 owner decisions are recorded below; implementation coverage must not be presumed. This is the unified EchoArchive + TakeGraph concept.
+Status: approved design, **implementation authorized after verified setup unlock merges**. All 41 owner decisions are recorded below; implementation coverage must not be presumed. This is the unified EchoArchive + TakeGraph concept.
 
 ## Product and audience
 
