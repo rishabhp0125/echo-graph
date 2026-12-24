@@ -1,0 +1,48 @@
+name: Setup documentation check
+on:
+  push:
+    paths:
+      - README.md
+      - AGENTS.md
+      - docs/**
+      - .github/workflows/setup-check.yml
+  pull_request:
+    paths:
+      - README.md
+      - AGENTS.md
+      - docs/**
+      - .github/workflows/setup-check.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: setup-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  verify-planning:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify required planning files
+        shell: bash
+        run: |
+          set -euo pipefail
+          for file in README.md AGENTS.md .gitignore docs/PRODUCT_SPEC.md docs/ARCHITECTURE.md docs/ROADMAP.md docs/ACCEPTANCE.md docs/WORKFLOW.md; do
+            test -s "$file" || { echo "Missing: $file"; exit 1; }
+          done
+          echo "All required planning files are present."
+      - name: Verify relative Markdown links
+        shell: bash
+        run: |
+          python3 - <<'PYTHON'
+          import pathlib, re
+          for path in pathlib.Path('.').rglob('*.md'):
+              for href in re.findall(r'\]\(([^)]+)\)', path.read_text()):
+                  if '://' in href or href.startswith(('#', 'mailto:')):
+                      continue
+                  target = href.split('#', 1)[0]
+                  if target and not (path.parent / target).exists():
+                      raise SystemExit(f'{path}: missing link {href}')
+          print('Relative documentation links verified.')
+          PYTHON

@@ -1,0 +1,69 @@
+# Local secrets and configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.tfstate
+*.tfstate.*
+.terraform/
+# Python / ML
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage/
+dist/
+build/
+*.egg-info/
+mlruns/
+mlartifacts/
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.safetensors
+# JavaScript
+node_modules/
+.vite/
+playwright-report/
+test-results/
+# Private recordings, datasets and model artifacts
+recordings/
+uploads/
+private/
+data/
+datasets/*
+!datasets/manifests/
+datasets/manifests/*
+!datasets/manifests/README.md
+models/artifacts/
+artifacts/
+*.wav
+*.flac
+*.mp3
+*.m4a
+*.ogg
+*.opus
+*.aac
+*.aiff
+*.aif
+*.wma
+*.mov
+*.mp4
+# Logs and runtime state
+*.log
+logs/
+tmp/
+.cache/
+*.sqlite
+*.sqlite3
+# OS / editors
+.DS_Store
+.idea/
+.vscode/
