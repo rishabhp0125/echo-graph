@@ -1,4 +1,4 @@
-name: Backend policy tests
+name: Backend policy and workspace integration tests
 on:
   push:
     paths:
@@ -13,11 +13,38 @@ permissions:
 jobs:
   unit:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: echograph_test
+          POSTGRES_PASSWORD: local_ci_only
+          POSTGRES_DB: echograph_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U echograph_test -d echograph_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
-      - name: Run dependency-free workspace policy tests
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install backend dependencies
+        run: python -m pip install -r backend/requirements.txt
+      - name: Apply workspace schema to disposable PostgreSQL
+        env:
+          PGHOST: localhost
+          PGPORT: '5432'
+          PGUSER: echograph_test
+          PGPASSWORD: local_ci_only
+          PGDATABASE: echograph_test
+        run: psql -v ON_ERROR_STOP=1 -f backend/migrations/001_workspaces.sql
+      - name: Run workspace API and persistence tests
         working-directory: backend
-        run: |
-          python3 --version
-          python3 -m unittest discover -s tests -v
+        env:
+          TEST_DATABASE_URL: postgresql+psycopg://echograph_test:local_ci_only@localhost:5432/echograph_test
+        run: python -m unittest discover -s tests -v
