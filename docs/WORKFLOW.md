@@ -1,6 +1,6 @@
 # Development & unattended workflow
 
-This repository is isolated from ChronicleGate. No implementation while the AGENTS.md setup-only gate remains active. No scheduled task is considered operational until an actual verified run demonstrates the required access; no costs or external audio fetching.
+This repository is isolated from ChronicleGate. Implementation may proceed only after the verified unlock PR merges and both current scheduled preflights remain valid. See [setup verification](SETUP_STATUS.md); no costs or external audio fetching.
 
 ## Repository policy
 
@@ -19,7 +19,7 @@ Subagents must follow AGENTS.md, have no authority to alter budget or scope, ins
 
 ## Recurring development run (after explicit gate release)
 
-Preferred daily separate-session automation, independent of ChronicleGate. An agent should:
+Daily dedicated existing-chat automation, independent of ChronicleGate. An agent should:
 
 1. Resolve the exact repository/branch and current approved specification; check setup gate and latest issues/PRs. If locked, perform only requested setup verification and report.
 2. Verify tools, repository/environment access, no unintended changes, and zero-cost constraints. If unable to access GitHub, compute, credentials or authorized audio, stop affected work and report.
@@ -30,4 +30,4 @@ Preferred daily separate-session automation, independent of ChronicleGate. An ag
 7. Send concise report: repository URL/branch, issue, actual changes, commit/PR, completed tests with outcomes, actual deployment status if applicable, free usage/constraints, blockers, next action. If nothing changed, report no commit honestly.
 8. Stop on ambiguous permission, cost, cross-user data risk, destructive action, major product change, or request for private credentials. Ask the owner/lead rather than improvise.
 
-Automation is periodic, not continuously coding. A schedule alone does not guarantee execution, tool availability, write permission, cloud environment or runtime while the user's computer is offline. The setup-only verification should confirm a scheduled executor can read the correct repo and AGENTS.md, access a permitted workspace, inspect expected files, and report actual observed results; use an explicitly authorized planning-only write test only if needed. No product implementation until the owner releases the gate. Preserve separate chats and repo-scoped instructions. No unapproved charges and no false commits.
+Automation is periodic, not continuously coding. A schedule alone does not guarantee execution, tool availability, write permission, cloud environment or runtime while the user's computer is offline. The setup-only verification should confirm a scheduled executor can read the correct repo and AGENTS.md, access a permitted workspace, inspect expected files, and report actual observed results; use an explicitly authorized planning-only write test only if needed. No product implementation until the verified unlock PR merges and both setup preflights remain valid. Preserve separate chats and repo-scoped instructions. No unapproved charges and no false commits.
