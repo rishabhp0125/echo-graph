@@ -1,8 +1,10 @@
 # AGENTS.md — EchoGraph
 
-## SETUP ONLY: hard gate
+## Verified development gate
 
-The owner approved the design and preparation of independent workspaces, repositories, planning documentation, workflows, and automation verification. **Do not implement any product feature, add application dependencies, provision hosting, begin training, upload music, or start feature commits until explicit authorization from the owner or designated lead confirms the setup has been completed and verified.** An automation starting, a proposed roadmap date arriving, or an unchecked task is not authorization. While locked, only perform setup work that the owner requested and report any blocker. Read this file at the start of every session. Do not remove this gate on your own.
+Both independent scheduled preflights were verified on December 24, 2026: [EchoGraph evidence](https://github.com/rishabhp0125/echo-graph/issues/1#issuecomment-8022921874) and [toolchain CI](https://github.com/rishabhp0125/echo-graph/actions/runs/51518315556); [ChronicleGate evidence](https://github.com/rishabhp0125/chronicle-gate/issues/1#issuecomment-8022460967) and [toolchain CI](https://github.com/rishabhp0125/chronicle-gate/actions/runs/51518522081). Rishabh Prasad explicitly authorized autonomous implementation on December 24 conditional on both passes. This authorization takes effect only after this setup-only unlock change passes required CI and is merged to main, and while both preflights remain valid. No paid services, hosting expenditure, deployments or other provisioning are authorized by this change.
+
+Read this file at every session. If either independently verified setup pass is invalidated, stop feature work and report; resume only when evidence is restored. An automation starting, a proposed roadmap date arriving, or an unchecked task is not authorization. All below guardrails remain binding.
 
 ## Source of truth
 
