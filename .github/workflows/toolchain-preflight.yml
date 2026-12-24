@@ -1,0 +1,37 @@
+name: Setup toolchain preflight
+on:
+  push:
+    paths:
+      - .github/workflows/toolchain-preflight.yml
+  pull_request:
+    paths:
+      - .github/workflows/toolchain-preflight.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify-toolchain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify Git and working tree
+        run: |
+          git --version
+          git rev-parse HEAD
+          git status --short
+      - name: Verify Node, Python, and FFmpeg
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --version
+          npm --version
+          python3 --version
+          if ! command -v ffmpeg; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          ffmpeg -version
+          node -e "require('node:assert/strict').equal(2+2,4)"
+          python3 -c 'assert 2+2 == 4'
+          ffmpeg -hide_banner -loglevel error -f lavfi -i anullsrc=r=16000:cl=mono -t 0.1 -f null -
