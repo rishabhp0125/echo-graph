@@ -33,5 +33,6 @@ def create_app_from_env():
         hide_parameters=True,
         connect_args={"connect_timeout": 5},
     )
-    app = create_app(WorkspaceStore(engine), verifier)
+    app = create_app(WorkspaceStore(engine), verifier, frontend_origin=os.environ.get("FRONTEND_ORIGIN") or None)
     return app
+

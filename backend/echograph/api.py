@@ -5,18 +5,24 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 import httpx
-from fastapi import Depends, FastAPI, HTTPException, Request, status
+from threading import Lock
+from time import monotonic
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, StringConstraints, field_validator
+
+
+from .workspace_limits import MAX_WORKSPACE_OFFSET, MAX_WORKSPACE_PAGE_SIZE, WorkspaceQuotaExceeded
 
 
 class WorkspaceStore(Protocol):
     """Server-side persistence boundary; identities are already verified."""
 
     def create_workspace(self, principal_id: UUID, name: str) -> dict: ...
-    def list_workspaces(self, principal_id: UUID) -> list[dict]: ...
+    def list_workspaces(self, principal_id: UUID, *, limit: int = MAX_WORKSPACE_PAGE_SIZE, offset: int = 0) -> list[dict]: ...
     def get_workspace(self, principal_id: UUID, workspace_id: UUID) -> dict | None: ...
 
 
@@ -125,10 +131,90 @@ class WorkspaceResponse(BaseModel):
     name: str
 
 
-def create_app(store: WorkspaceStore, verifier: AuthVerifier) -> FastAPI:
+class WorkspaceBodyLimit:
+    """Bound workspace creation JSON before FastAPI parses it; handle chunked bodies."""
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if (scope["type"] != "http" or scope["method"] != "POST"
+                or scope["path"].rstrip("/") != "/api/workspaces"):
+            await self.app(scope, receive, send)
+            return
+        body = bytearray()
+        while True:
+            message = await receive()
+            if message["type"] != "http.request":
+                return  # disconnected
+            chunk = message.get("body", b"")
+            if len(body) + len(chunk) > 4096:
+                await JSONResponse(status_code=413, content={"detail": "Request too large"})(scope, receive, send)
+                return
+            body.extend(chunk)
+            if not message.get("more_body", False):
+                break
+        delivered = False
+        async def replay():
+            nonlocal delivered
+            if not delivered:
+                delivered = True
+                return {"type": "http.request", "body": bytes(body), "more_body": False}
+            return await receive()
+        await self.app(scope, replay, send)
+
+
+class RequestBudget:
+    """Fixed-memory process-local token bucket; a shared ingress limit is still needed."""
+    def __init__(self, capacity: int, refill_per_second: float):
+        self.capacity = capacity
+        self.refill = refill_per_second
+        self.tokens = float(capacity)
+        self.updated = monotonic()
+        self.lock = Lock()
+
+    def allow(self) -> bool:
+        with self.lock:
+            now = monotonic()
+            self.tokens = min(self.capacity, self.tokens + (now - self.updated) * self.refill)
+            self.updated = now
+            if self.tokens < 1:
+                return False
+            self.tokens -= 1
+            return True
+
+
+def create_app(
+    store: WorkspaceStore,
+    verifier: AuthVerifier,
+    *,
+    frontend_origin: str | None = None,
+    auth_budget: RequestBudget | None = None,
+) -> FastAPI:
     """Create an app with trusted persistence and identity dependencies."""
     app = FastAPI(title="EchoGraph API", debug=False)
     bearer = HTTPBearer(auto_error=False)
+    budget = auth_budget if auth_budget is not None else RequestBudget(60, 2)
+    app.add_middleware(WorkspaceBodyLimit)
+    if frontend_origin:
+        parsed = urlsplit(frontend_origin)
+        if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+            or parsed.username is not None or parsed.password is not None
+            or parsed.path or parsed.query or parsed.fragment
+            or "*" in frontend_origin
+            or (parsed.scheme == "http" and parsed.hostname not in {"localhost", "127.0.0.1", "::1"})):
+            raise ValueError("Invalid frontend origin")
+        app.add_middleware(
+            CORSMiddleware, allow_origins=[frontend_origin],
+            allow_methods=["GET", "POST"], allow_headers=["Authorization", "Content-Type"],
+            allow_credentials=False,
+        )
+
+    @app.middleware("http")
+    async def private_response(request: Request, call_next):
+        response = await call_next(request)
+        if request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(_: Request, __: RequestValidationError) -> JSONResponse:
@@ -154,6 +240,8 @@ def create_app(store: WorkspaceStore, verifier: AuthVerifier) -> FastAPI:
             or not _valid_token(credentials.credentials)
         ):
             raise unauthorized()
+        if not budget.allow():
+            raise HTTPException(status_code=429, detail="Request limit reached", headers={"Retry-After": "1"})
         identity = verifier(credentials.credentials)
         if not isinstance(identity, UUID):
             raise unauthorized()
@@ -173,11 +261,18 @@ def create_app(store: WorkspaceStore, verifier: AuthVerifier) -> FastAPI:
     def create_workspace(
         request: WorkspaceCreate, identity: Annotated[UUID, Depends(principal)]
     ) -> dict:
-        return store.create_workspace(identity, request.name)
+        try:
+            return store.create_workspace(identity, request.name)
+        except WorkspaceQuotaExceeded:
+            raise HTTPException(status_code=409, detail="Workspace limit reached") from None
 
     @app.get("/api/workspaces", response_model=list[WorkspaceResponse])
-    def list_workspaces(identity: Annotated[UUID, Depends(principal)]) -> list[dict]:
-        return store.list_workspaces(identity)
+    def list_workspaces(
+        identity: Annotated[UUID, Depends(principal)],
+        limit: Annotated[int, Query(ge=1, le=MAX_WORKSPACE_PAGE_SIZE)] = MAX_WORKSPACE_PAGE_SIZE,
+        offset: Annotated[int, Query(ge=0, le=MAX_WORKSPACE_OFFSET)] = 0,
+    ) -> list[dict]:
+        return store.list_workspaces(identity, limit=limit, offset=offset)
 
     @app.get("/api/workspaces/{workspace_id}", response_model=WorkspaceResponse)
     def get_workspace(
@@ -190,3 +285,4 @@ def create_app(store: WorkspaceStore, verifier: AuthVerifier) -> FastAPI:
         return workspace
 
     return app
+

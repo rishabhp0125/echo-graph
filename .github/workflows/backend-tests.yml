@@ -42,7 +42,9 @@ jobs:
           PGUSER: echograph_test
           PGPASSWORD: local_ci_only
           PGDATABASE: echograph_test
-        run: psql -v ON_ERROR_STOP=1 -f backend/migrations/001_workspaces.sql
+        run: |
+          psql -v ON_ERROR_STOP=1 -f backend/migrations/001_workspaces.sql
+          psql -v ON_ERROR_STOP=1 -f backend/migrations/002_workspace_runtime.sql
       - name: Run workspace API and persistence tests
         working-directory: backend
         env:
