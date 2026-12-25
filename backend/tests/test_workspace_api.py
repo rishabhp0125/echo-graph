@@ -5,7 +5,8 @@ from uuid import UUID
 import httpx
 from fastapi.testclient import TestClient
 
-from echograph.api import SupabaseAuthVerifier, create_app
+from echograph.api import RequestBudget, SupabaseAuthVerifier, create_app
+from echograph.workspace_limits import WorkspaceQuotaExceeded
 
 
 ALICE = UUID(int=101)
@@ -27,13 +28,13 @@ class FakeStore:
         self.calls.append(("create", principal_id, name))
         return {"id": ALICE_SPACE, "name": name}
 
-    def list_workspaces(self, principal_id):
-        self.calls.append(("list", principal_id))
+    def list_workspaces(self, principal_id, *, limit=50, offset=0):
+        self.calls.append(("list", principal_id, limit, offset))
         return [
             {"id": workspace_id, "name": name}
             for workspace_id, (owner, name) in self.rows.items()
             if owner == principal_id
-        ]
+        ][offset:offset+limit]
 
     def get_workspace(self, principal_id, workspace_id):
         self.calls.append(("get", principal_id, workspace_id))
@@ -121,7 +122,7 @@ class WorkspaceAPITests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), [{"id": str(ALICE_SPACE), "name": "Alice space"}])
-        self.assertEqual(self.store.calls, [("list", ALICE)])
+        self.assertEqual(self.store.calls, [("list", ALICE, 50, 0)])
 
     def test_get_isolation_and_non_disclosure(self):
         response = self.client.get(
@@ -142,6 +143,43 @@ class WorkspaceAPITests(unittest.TestCase):
             self.store.calls[-2:],
             [("get", BOB, ALICE_SPACE), ("get", BOB, REVOKED_SPACE)],
         )
+
+    def test_bounded_list_and_body(self):
+        response = self.client.get("/api/workspaces?limit=1&offset=1", headers=self.alice)
+        self.assertEqual(response.json(), [])
+        self.assertEqual(self.store.calls[-1], ("list", ALICE, 1, 1))
+        for query in ("limit=51", "offset=10001", "offset=-1", "limit=0"):
+            self.assertEqual(self.client.get("/api/workspaces?" + query, headers=self.alice).status_code, 422)
+        response = self.client.post("/api/workspaces", headers=self.alice, json={"name": "x" * 5000})
+        self.assertEqual(response.status_code, 413)
+
+    def test_quota_conflict(self):
+        def exceeded(*args):
+            raise WorkspaceQuotaExceeded()
+        self.store.create_workspace = exceeded
+        result = self.client.post("/api/workspaces", headers=self.alice, json={"name": "new"})
+        self.assertEqual(result.status_code, 409)
+        self.assertEqual(result.json(), {"detail": "Workspace limit reached"})
+
+    def test_bounded_auth_budget(self):
+        with TestClient(create_app(self.store, auth, auth_budget=RequestBudget(1, 0))) as client:
+            self.assertEqual(client.get("/api/workspaces", headers=self.alice).status_code, 200)
+            self.assertEqual(client.get("/api/workspaces", headers=self.alice).status_code, 429)
+
+    def test_exact_cors_and_no_store(self):
+        with TestClient(create_app(self.store, auth, frontend_origin="https://app.example.test")) as client:
+            headers = {"Origin": "https://app.example.test", "Access-Control-Request-Method": "POST",
+                       "Access-Control-Request-Headers": "authorization,content-type"}
+            preflight = client.options("/api/workspaces", headers=headers)
+            self.assertEqual(preflight.status_code, 200)
+            self.assertEqual(preflight.headers["access-control-allow-origin"], headers["Origin"])
+            self.assertNotIn("access-control-allow-credentials", preflight.headers)
+            denied = client.options("/api/workspaces", headers={**headers, "Origin": "https://evil.example.test"})
+            self.assertNotIn("access-control-allow-origin", denied.headers)
+            self.assertEqual(client.get("/api/workspaces", headers=self.alice).headers["cache-control"], "no-store")
+        for invalid in ("*", "http://app.example.test", "https://app.example.test/path"):
+            with self.assertRaises(ValueError):
+                create_app(self.store, auth, frontend_origin=invalid)
 
     def test_malformed_workspace_id_rejected(self):
         response = self.client.get("/api/workspaces/not-a-uuid", headers=self.alice)
@@ -204,3 +242,4 @@ class SupabaseAuthVerifierTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
