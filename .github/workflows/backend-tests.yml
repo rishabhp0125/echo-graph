@@ -45,7 +45,15 @@ jobs:
         run: |
           psql -v ON_ERROR_STOP=1 -f backend/migrations/001_workspaces.sql
           psql -v ON_ERROR_STOP=1 -f backend/migrations/002_workspace_runtime.sql
-      - name: Run workspace API and persistence tests
+      - name: Verify actual media decoder toolchain
+        run: |
+          if ! command -v ffmpeg || ! command -v ffprobe; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          ffmpeg -version
+          ffprobe -version
+      - name: Run workspace API, persistence and media validation tests
         working-directory: backend
         env:
           TEST_DATABASE_URL: postgresql+psycopg://echograph_test:local_ci_only@localhost:5432/echograph_test
