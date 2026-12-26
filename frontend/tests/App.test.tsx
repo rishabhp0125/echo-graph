@@ -3,9 +3,15 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import App from '../src/App';
 import { RequestError } from '../src/api';
-import type { Client, Session, Workspace } from '../src/api';
+import type { Client, Session, Workspace, Recording } from '../src/api';
 
 const workspace = { id: 'd2719daf-bc2f-49cf-b40c-bd2d4fef7504', name: 'Private workspace' };
+const recording: Recording = {
+  id: '24bbc127-9798-43fd-8469-90aa513ecaed', workspace_id: workspace.id,
+  filename: 'calibration.wav', title: 'Calibration', content_type: 'audio/wav',
+  size_bytes: 4, duration_seconds: 0.5, sample_rate: 8000, channels: 1,
+  codec: 'pcm_s16le', format: 'wav', created_at: '2026-12-26T00:00:00Z',
+};
 function mockedClient() {
   const session: Session = { accessToken: 'test-access-token', expiresAt: Date.now() + 60_000 };
   return {
@@ -13,6 +19,8 @@ function mockedClient() {
     signOut: vi.fn(async () => {}),
     listWorkspaces: vi.fn(async (): Promise<Workspace[]> => [workspace]),
     createWorkspace: vi.fn(async () => ({ id: workspace.id, name: 'New workspace' })),
+    listRecordings: vi.fn(async (_session: Session, _workspaceId: string, _signal?: AbortSignal): Promise<Recording[]> => []),
+    uploadRecording: vi.fn(async (_session: Session, _workspaceId: string, _file: File, _title: string, _authorized: boolean, _signal?: AbortSignal): Promise<Recording> => recording),
   } satisfies Client;
 }
 async function signIn() {
@@ -97,5 +105,82 @@ describe('private workspace session', () => {
     expect(signal.aborted).toBe(true);
     resolve([workspace]);
     expect(screen.queryByText(workspace.name)).toBeNull();
+  });
+});
+
+
+describe('private recording library', () => {
+  it('lists only after selecting a workspace and refreshes from server after explicit rights upload', async () => {
+    const client = mockedClient();
+    client.listRecordings.mockResolvedValueOnce([]).mockResolvedValueOnce([recording]);
+    render(<App client={client} />);
+    await signIn();
+    expect(client.listRecordings).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByRole('button', { name: workspace.name }));
+    await screen.findByText('No recordings yet.');
+    const upload = screen.getByRole('button', { name: 'Upload recording' }) as HTMLButtonElement;
+    expect(upload.disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText('Recording title'), { target: { value: 'Calibration' } });
+    const file = new File([new Uint8Array(4)], 'calibration.wav', { type: 'audio/wav' });
+    fireEvent.change(screen.getByLabelText('WAV recording'), { target: { files: [file] } });
+    fireEvent.click(screen.getByRole('checkbox'));
+    expect(upload.disabled).toBe(false);
+    fireEvent.submit(upload.closest('form')!);
+    await screen.findByText('Calibration');
+    expect(client.uploadRecording).toHaveBeenCalledWith(expect.anything(), workspace.id, file, 'Calibration', true, expect.any(AbortSignal));
+    expect(client.listRecordings).toHaveBeenCalledTimes(2);
+    expect((screen.getByRole('checkbox') as HTMLInputElement).checked).toBe(false);
+  });
+
+  it('aborts and discards a late recording list after switching workspaces', async () => {
+    const client = mockedClient();
+    const other = { id: '2d229f11-ff05-4444-95b5-9ff6453db123', name: 'Other workspace' };
+    client.listWorkspaces.mockResolvedValueOnce([workspace, other]);
+    let resolve!: (items: Recording[]) => void;
+    client.listRecordings.mockImplementationOnce(() => new Promise(r => { resolve = r; }));
+    render(<App client={client} />);
+    await signIn();
+    fireEvent.click(await screen.findByRole('button', { name: workspace.name }));
+    await waitFor(() => expect(client.listRecordings).toHaveBeenCalledTimes(1));
+    const signal = client.listRecordings.mock.calls[0][2]!;
+    fireEvent.click(await screen.findByRole('button', { name: other.name }));
+    await screen.findByText('No recordings yet.');
+    expect(signal.aborted).toBe(true);
+    resolve([recording]);
+    expect(screen.queryByText(recording.title)).toBeNull();
+  });
+
+  it('aborts upload and clears private recording data immediately on logout', async () => {
+    const client = mockedClient();
+    client.listRecordings.mockResolvedValueOnce([recording]);
+    let resolve!: (item: Recording) => void;
+    client.uploadRecording.mockImplementationOnce(() => new Promise(r => { resolve = r; }));
+    render(<App client={client} />);
+    await signIn();
+    fireEvent.click(await screen.findByRole('button', { name: workspace.name }));
+    await screen.findByText(recording.title);
+    fireEvent.change(screen.getByLabelText('Recording title'), { target: { value: 'Calibration' } });
+    fireEvent.change(screen.getByLabelText('WAV recording'), { target: { files: [new File(['x'], 'test.wav')] } });
+    fireEvent.click(screen.getByRole('checkbox'));
+    fireEvent.submit(screen.getByRole('button', { name: 'Upload recording' }).closest('form')!);
+    await waitFor(() => expect(client.uploadRecording).toHaveBeenCalledTimes(1));
+    const signal = client.uploadRecording.mock.calls[0][5]!;
+    fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+    await screen.findByRole('heading', { name: 'Sign in' });
+    expect(signal.aborted).toBe(true);
+    resolve(recording);
+    expect(screen.queryByText(recording.title)).toBeNull();
+    expect(screen.queryByLabelText('WAV recording')).toBeNull();
+  });
+
+  it('shows recording permission denial without ending otherwise valid workspace session', async () => {
+    const client = mockedClient();
+    client.listRecordings.mockRejectedValueOnce(new RequestError('forbidden'));
+    render(<App client={client} />);
+    await signIn();
+    fireEvent.click(await screen.findByRole('button', { name: workspace.name }));
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'Your workspaces' })).toBeTruthy();
+    expect(screen.queryByText(recording.title)).toBeNull();
   });
 });

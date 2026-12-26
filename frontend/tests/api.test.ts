@@ -100,3 +100,61 @@ describe('session and workspace requests', () => {
     ]);
   });
 });
+
+describe('workspace recording requests', () => {
+  const recording = {
+    id: '24bbc127-9798-43fd-8469-90aa513ecaed', workspace_id: workspace.id,
+    filename: 'Test & take.wav', title: 'Calibration', content_type: 'audio/wav',
+    size_bytes: 4, duration_seconds: 0.5, sample_rate: 8000, channels: 1,
+    codec: 'pcm_s16le', format: 'wav', created_at: '2026-12-26T00:00:00Z',
+  };
+  const file = () => new File([new Uint8Array(4)], recording.filename, { type: 'audio/wav' });
+
+  it('uploads only authorized raw bytes and encoded metadata to the selected workspace', async () => {
+    const send = mockSend(recording, 201);
+    const blob = file();
+    expect(await makeClient(config, send, now).uploadRecording(session, workspace.id, blob, ' Calibration ', true)).toEqual(recording);
+    expect(send.mock.calls[0]).toEqual([
+      'http://localhost:8000/api/workspaces/' + workspace.id + '/recordings',
+      expect.objectContaining({
+        method: 'POST', body: blob, cache: 'no-store', redirect: 'error', credentials: 'omit',
+        headers: { Authorization: 'Bearer ' + session.accessToken, 'Content-Type': 'audio/wav',
+          'X-Recording-Filename': 'Test%20%26%20take.wav', 'X-Recording-Title': 'Calibration',
+          'X-Recording-Authorized': 'true' },
+      }),
+    ]);
+  });
+
+  it('rejects missing attestation, bad format, oversized file and invalid path before sending', async () => {
+    const send = mockSend(recording, 201);
+    const client = makeClient(config, send, now);
+    await expect(client.uploadRecording(session, workspace.id, file(), 'Calibration', false)).rejects.toMatchObject({ code: 'invalid' });
+    await expect(client.uploadRecording(session, '../outside', file(), 'Calibration', true)).rejects.toMatchObject({ code: 'invalid' });
+    await expect(client.uploadRecording(session, workspace.id, new File(['x'], 'file.mp3'), 'Calibration', true)).rejects.toMatchObject({ code: 'invalid' });
+    await expect(client.uploadRecording(session, workspace.id, new File([], 'empty.wav'), 'Calibration', true)).rejects.toMatchObject({ code: 'invalid' });
+    const large = new File([new Uint8Array(20 * 1024 * 1024 + 1)], 'large.wav');
+    await expect(client.uploadRecording(session, workspace.id, large, 'Calibration', true)).rejects.toMatchObject({ code: 'too_large' });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('uses exact GET destination and rejects another workspace or malformed data', async () => {
+    const send = mockSend([recording]);
+    expect(await makeClient(config, send, now).listRecordings(session, workspace.id)).toEqual([recording]);
+    expect(send.mock.calls[0]).toEqual([
+      'http://localhost:8000/api/workspaces/' + workspace.id + '/recordings',
+      expect.objectContaining({ method: 'GET', headers: { Authorization: 'Bearer ' + session.accessToken, Accept: 'application/json' } }),
+    ]);
+    for (const item of [{ ...recording, workspace_id: 'bad' }, { ...recording, duration_seconds: -1 }]) {
+      await expect(makeClient(config, mockSend([item]), now).listRecordings(session, workspace.id)).rejects.toMatchObject({ code: 'unavailable' });
+    }
+  });
+
+  it('handles recording conflict and access errors without leaking upstream messages', async () => {
+    for (const [status, code] of [[404, 'forbidden'], [409, 'conflict'], [413, 'too_large'], [415, 'invalid']] as const) {
+      const error = await makeClient(config, mockSend({ detail: 'private-detail' }, status), now)
+        .uploadRecording(session, workspace.id, file(), 'Calibration', true).catch(e => e);
+      expect(error).toMatchObject({ code });
+      expect(error.message).not.toContain('private-detail');
+    }
+  });
+});
