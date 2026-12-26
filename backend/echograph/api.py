@@ -189,6 +189,8 @@ def create_app(
     *,
     frontend_origin: str | None = None,
     auth_budget: RequestBudget | None = None,
+    recording_store=None,
+    recording_storage=None,
 ) -> FastAPI:
     """Create an app with trusted persistence and identity dependencies."""
     app = FastAPI(title="EchoGraph API", debug=False)
@@ -205,7 +207,7 @@ def create_app(
             raise ValueError("Invalid frontend origin")
         app.add_middleware(
             CORSMiddleware, allow_origins=[frontend_origin],
-            allow_methods=["GET", "POST"], allow_headers=["Authorization", "Content-Type"],
+            allow_methods=["GET", "POST"], allow_headers=["Authorization", "Content-Type", "X-Recording-Filename", "X-Recording-Title", "X-Recording-Authorized"],
             allow_credentials=False,
         )
 
@@ -284,5 +286,10 @@ def create_app(
             raise HTTPException(status_code=404, detail="Workspace not found")
         return workspace
 
+    if (recording_store is None) != (recording_storage is None):
+        raise ValueError("Both recording dependencies are required")
+    if recording_store is not None:
+        from .recording_api import register_recordings
+        register_recordings(app, recording_store, recording_storage, principal)
     return app
 

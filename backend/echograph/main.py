@@ -1,5 +1,6 @@
 """Explicit environment-configured production application factory."""
 import os
+from pathlib import Path
 
 from sqlalchemy import create_engine
 from sqlalchemy.engine import make_url
@@ -33,6 +34,13 @@ def create_app_from_env():
         hide_parameters=True,
         connect_args={"connect_timeout": 5},
     )
-    app = create_app(WorkspaceStore(engine), verifier, frontend_origin=os.environ.get("FRONTEND_ORIGIN") or None)
+    # Explicit local-only opt-in; never create or pretend to configure cloud storage.
+    root = os.environ.get("ECHO_LOCAL_STORAGE_ROOT")
+    options = {}
+    if root:
+        from .private_storage import PrivateStorage
+        from .recording_store import RecordingStore
+        options = {"recording_store": RecordingStore(engine), "recording_storage": PrivateStorage(Path(root))}
+    app = create_app(WorkspaceStore(engine), verifier, frontend_origin=os.environ.get("FRONTEND_ORIGIN") or None, **options)
     return app
 
