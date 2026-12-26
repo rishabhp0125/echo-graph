@@ -1,5 +1,12 @@
 // Browser-only network boundary. The backend remains authoritative for access.
 export type Workspace = Readonly<{ id: string; name: string }>;
+export type Recording = Readonly<{
+  id: string; workspace_id: string; filename: string; title: string;
+  content_type: string; size_bytes: number; duration_seconds: number;
+  sample_rate: number; channels: number; codec: string; format: string; created_at: string;
+}>;
+export const MAX_RECORDING_BYTES = 20 * 1024 * 1024;
+const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 export type Session = Readonly<{ accessToken: string; expiresAt: number }>;
 export type Config = Readonly<{
   apiOrigin: string;
@@ -7,12 +14,15 @@ export type Config = Readonly<{
   publishableKey: string;
 }>;
 export class RequestError extends Error {
-  constructor(readonly code: 'invalid' | 'unauthorized' | 'rate_limited' | 'unavailable') {
+  constructor(readonly code: 'invalid' | 'unauthorized' | 'rate_limited' | 'unavailable' | 'conflict' | 'forbidden' | 'too_large') {
     super({
       invalid: 'Check the information and try again.',
       unauthorized: 'Sign in again to continue.',
       rate_limited: 'Too many requests. Wait before trying again.',
       unavailable: 'The service is unavailable. Try again later.',
+      conflict: 'The upload conflicts with an existing recording or workspace limit.',
+      forbidden: 'This workspace or action is not available to you.',
+      too_large: 'The recording exceeds the upload limit.',
     }[code]);
   }
 }
@@ -63,6 +73,13 @@ function statusError(status: number): RequestError {
   if (status === 429) return new RequestError('rate_limited');
   return new RequestError('unavailable');
 }
+function recordingStatusError(status: number): RequestError {
+  if (status === 403 || status === 404) return new RequestError('forbidden');
+  if (status === 409) return new RequestError('conflict');
+  if (status === 413) return new RequestError('too_large');
+  if (status === 415) return new RequestError('invalid');
+  return statusError(status);
+}
 async function json(response: Response): Promise<unknown> {
   try {
     return await response.json();
@@ -75,11 +92,39 @@ function record(value: unknown): value is Record<string, unknown> {
 }
 function workspace(value: unknown): Workspace {
   if (!record(value) || typeof value.id !== 'string' ||
-      !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(value.id) ||
+      !uuid.test(value.id) ||
       typeof value.name !== 'string' || value.name.length < 1) {
     throw new RequestError('unavailable');
   }
   return { id: value.id, name: value.name };
+}
+function recording(value: unknown, workspaceId: string): Recording {
+  if (!record(value) || typeof value.id !== 'string' || !uuid.test(value.id) ||
+      value.workspace_id !== workspaceId ||
+      typeof value.filename !== 'string' || !value.filename || value.filename.length > 320 ||
+      typeof value.title !== 'string' || !value.title || value.title.length > 240 ||
+      typeof value.content_type !== 'string' || !['audio/wav', 'audio/x-wav', 'audio/wave'].includes(value.content_type) ||
+      typeof value.size_bytes !== 'number' || !Number.isSafeInteger(value.size_bytes) ||
+      value.size_bytes < 1 || value.size_bytes > MAX_RECORDING_BYTES ||
+      typeof value.duration_seconds !== 'number' || !Number.isFinite(value.duration_seconds) ||
+      value.duration_seconds <= 0 || value.duration_seconds > 300 ||
+      typeof value.sample_rate !== 'number' || !Number.isInteger(value.sample_rate) ||
+      value.sample_rate < 8000 || value.sample_rate > 48000 ||
+      typeof value.channels !== 'number' || ![1, 2].includes(value.channels) ||
+      typeof value.codec !== 'string' || !['pcm_s16le', 'pcm_s24le', 'pcm_s32le', 'pcm_u8', 'pcm_f32le'].includes(value.codec) ||
+      value.format !== 'wav' || typeof value.created_at !== 'string' || !Number.isFinite(Date.parse(value.created_at))) {
+    throw new RequestError('unavailable');
+  }
+  return {
+    id: value.id, workspace_id: workspaceId, filename: value.filename, title: value.title,
+    content_type: value.content_type, size_bytes: value.size_bytes,
+    duration_seconds: value.duration_seconds, sample_rate: value.sample_rate, channels: value.channels,
+    codec: value.codec, format: value.format, created_at: value.created_at,
+  };
+}
+function validWorkspaceId(value: string): string {
+  if (typeof value !== 'string' || !uuid.test(value)) throw new RequestError('invalid');
+  return value;
 }
 function token(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= 8192 &&
@@ -87,8 +132,8 @@ function token(value: unknown): value is string {
 }
 
 export function makeClient(config: Config, send = fetch, now = Date.now) {
-  async function request(url: string, init: RequestInit, signal?: AbortSignal) {
-    const timeout = AbortSignal.timeout(15_000);
+  async function request(url: string, init: RequestInit, signal?: AbortSignal, recordingRequest = false) {
+    const timeout = AbortSignal.timeout(recordingRequest && init.method === 'POST' ? 60_000 : 15_000);
     try {
       const response = await send(url, {
         ...init,
@@ -98,7 +143,7 @@ export function makeClient(config: Config, send = fetch, now = Date.now) {
         redirect: 'error',
         referrerPolicy: 'no-referrer',
       });
-      if (!response.ok) throw statusError(response.status);
+      if (!response.ok) throw (recordingRequest ? recordingStatusError(response.status) : statusError(response.status));
       return response;
     } catch (error) {
       if (error instanceof RequestError) throw error;
@@ -153,6 +198,42 @@ export function makeClient(config: Config, send = fetch, now = Date.now) {
         body: JSON.stringify({ name: trimmed }),
       }, signal);
       return workspace(await json(response));
+    },
+    async listRecordings(session: Session, workspaceId: string, signal?: AbortSignal): Promise<Recording[]> {
+      const id = validWorkspaceId(workspaceId);
+      const response = await request(config.apiOrigin + '/api/workspaces/' + id + '/recordings', {
+        method: 'GET', headers: { Authorization: authorization(session), Accept: 'application/json' },
+      }, signal, true);
+      const value = await json(response);
+      if (!Array.isArray(value) || value.length > 50) throw new RequestError('unavailable');
+      return value.map(item => recording(item, id));
+    },
+    async uploadRecording(session: Session, workspaceId: string, file: File, title: string,
+                          authorized: boolean, signal?: AbortSignal): Promise<Recording> {
+      const id = validWorkspaceId(workspaceId);
+      const trimmed = title.trim();
+      if (authorized !== true || !(file instanceof File) || !file.name.toLowerCase().endsWith('.wav') ||
+          file.name.startsWith('.') || file.name !== file.name.trim() ||
+          /[\x00-\x1f\x7f/\\:]/u.test(file.name) || [...file.name].length > 160 ||
+          !trimmed || [...trimmed].length > 120 || /[\x00-\x1f\x7f]/u.test(trimmed) ||
+          !['', 'audio/wav', 'audio/x-wav', 'audio/wave'].includes(file.type) || file.size < 1) {
+        throw new RequestError('invalid');
+      }
+      if (file.size > MAX_RECORDING_BYTES) throw new RequestError('too_large');
+      let encodedFilename: string, encodedTitle: string;
+      try {
+        encodedFilename = encodeURIComponent(file.name);
+        encodedTitle = encodeURIComponent(trimmed);
+      } catch { throw new RequestError('invalid'); }
+      const response = await request(config.apiOrigin + '/api/workspaces/' + id + '/recordings', {
+        method: 'POST',
+        headers: { Authorization: authorization(session), 'Content-Type': 'audio/wav',
+          'X-Recording-Filename': encodedFilename, 'X-Recording-Title': encodedTitle,
+          'X-Recording-Authorized': 'true' },
+        body: file,
+      }, signal, true);
+      if (response.status !== 201) throw new RequestError('unavailable');
+      return recording(await json(response), id);
     },
   };
 }

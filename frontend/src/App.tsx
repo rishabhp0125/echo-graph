@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { RequestError } from './api';
-import type { Client, Session, Workspace } from './api';
+import type { Client, Session, Workspace, Recording } from './api';
 
 function message(error: unknown): string {
   return error instanceof RequestError ? error.message : 'Something went wrong. Try again.';
@@ -49,8 +49,104 @@ function SignIn({ client, signedIn }: { client: Client; signedIn: (session: Sess
   </section>;
 }
 
+function Recordings({ client, session, workspace, onExpired }: {
+  client: Client; session: Session; workspace: Workspace; onExpired: () => void;
+}) {
+  const [records, setRecords] = useState<Recording[]>([]);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [uploading, setUploading] = useState(false);
+  const [refresh, setRefresh] = useState(0);
+  const [attested, setAttested] = useState(false);
+  const fileInput = useRef<HTMLInputElement | null>(null);
+  const uploadRequest = useRef<AbortController | null>(null);
+
+  const fail = useCallback((err: unknown) => {
+    if (err instanceof RequestError && err.code === 'unauthorized') onExpired();
+    else {
+      if (err instanceof RequestError && err.code === 'forbidden') setRecords([]);
+      setError(message(err));
+    }
+  }, [onExpired]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setRecords([]);
+    setError('');
+    setLoading(true);
+    client.listRecordings(session, workspace.id, controller.signal)
+      .then(items => { if (!controller.signal.aborted) setRecords(items); })
+      .catch(err => { if (!controller.signal.aborted) fail(err); })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [client, session, workspace.id, refresh, fail]);
+  useEffect(() => () => uploadRequest.current?.abort(), []);
+
+  async function upload(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (uploadRequest.current || loading || !attested) return;
+    const form = event.currentTarget;
+    const data = new FormData(form);
+    const file = fileInput.current?.files?.[0];
+    if (!file) { setError('Choose a WAV recording first.'); return; }
+    const controller = new AbortController();
+    uploadRequest.current = controller;
+    setUploading(true);
+    setError('');
+    setNotice('');
+    try {
+      await client.uploadRecording(session, workspace.id, file, String(data.get('title') ?? ''), attested, controller.signal);
+      if (!controller.signal.aborted) {
+        form.reset();
+        setAttested(false);
+        setNotice('Recording saved. Analysis is not available yet.');
+        setRefresh(value => value + 1);
+      }
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        // A failed or timed-out request may have reached the server. No
+        // automatic retry; require fresh rights confirmation.
+        setAttested(false);
+        if (err instanceof RequestError && err.code === 'unavailable') {
+          setNotice('Upload outcome not confirmed. Refresh recordings before retrying.');
+        }
+        fail(err);
+      }
+    } finally {
+      uploadRequest.current = null;
+      if (!controller.signal.aborted) setUploading(false);
+    }
+  }
+
+  return <section className="panel recordings" aria-labelledby="recording-title">
+    <div className="section-heading">
+      <h2 id="recording-title">{workspace.name} recordings</h2>
+      <button type="button" className="secondary" disabled={loading || uploading}
+        onClick={() => { setNotice(''); setRefresh(value => value + 1); }}>Refresh recordings</button>
+    </div>
+    <p>Select only audio you are authorized to upload and analyze. WAV only, up to 20 MiB and five minutes. Recordings remain private.</p>
+    <form onSubmit={upload}>
+      <label>Recording title<input name="title" required maxLength={120} disabled={loading || uploading} /></label>
+      <label>WAV recording<input ref={fileInput} type="file" accept=".wav,audio/wav,audio/x-wav" onChange={() => setAttested(false)} required disabled={loading || uploading} /></label>
+      <label className="attestation"><input type="checkbox" checked={attested}
+        onChange={event => setAttested(event.target.checked)} disabled={loading || uploading} required />
+        I confirm I have the rights to upload and privately analyze this recording.</label>
+      <button type="submit" disabled={loading || uploading || !attested}>{uploading ? 'Uploading…' : 'Upload recording'}</button>
+    </form>
+    {notice && <p role="status">{notice}</p>}
+    {error && <p role="alert" className="error">{error}</p>}
+    {loading ? <p role="status">Loading recordings…</p> :
+      records.length ? <ul className="recording-list">{records.map(item =>
+        <li key={item.id}><strong>{item.title}</strong><span>{item.filename}</span>
+          <span>{item.duration_seconds.toFixed(2)} s · {item.sample_rate.toLocaleString()} Hz · {item.channels === 1 ? 'Mono' : 'Stereo'}</span></li>)}</ul> :
+          !error && <p>No recordings yet.</p>}
+  </section>;
+}
+
 function Workspaces({ client, session, onExpired }: { client: Client; session: Session; onExpired: () => void }) {
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
@@ -99,7 +195,8 @@ function Workspaces({ client, session, onExpired }: { client: Client; session: S
     }
   }
 
-  return <section className="panel" aria-labelledby="workspace-title">
+  const selected = !loading && workspaces.find(item => item.id === selectedId);
+  return <><section className="panel" aria-labelledby="workspace-title">
     <div className="section-heading">
       <h1 id="workspace-title">Your workspaces</h1>
       <button type="button" className="secondary" disabled={loading || creating} onClick={() => setRefresh(value => value + 1)}>Refresh</button>
@@ -112,9 +209,12 @@ function Workspaces({ client, session, onExpired }: { client: Client; session: S
     {error && <p role="alert" className="error">{error}</p>}
     {loading ? <p role="status">Loading workspaces…</p> :
       workspaces.length ? <ul className="workspace-list">{workspaces.map(item =>
-        <li key={item.id}>{item.name}</li>)}</ul> :
+        <li key={item.id}><button type="button" className="secondary" aria-pressed={selectedId === item.id}
+          onClick={() => setSelectedId(item.id)}>{item.name}</button></li>)}</ul> :
       !error && <p>No workspaces yet.</p>}
-  </section>;
+  </section>
+  {selected && <Recordings key={selected.id} client={client} session={session} workspace={selected} onExpired={onExpired} />}
+  </>;
 }
 
 export default function App({ client }: { client: Client }) {
