@@ -13,6 +13,8 @@ import os
 from pathlib import Path
 import sys
 
+from .pitch_analysis import PitchAnalysis, analyze_pitch_pcm
+
 from .media_validation import (
     AudioValidation, MediaValidationError, MAX_FILE_BYTES, MAX_DURATION_SECONDS,
     MAX_CHANNELS, MAX_SAMPLE_RATE, _DECODE_RATE, _DECODE_TIMEOUT,
@@ -103,10 +105,10 @@ def _extract_pcm(decoded: bytes) -> AudioFeatures:
     )
 
 
-def extract_audio_features(
+def _decode_validated_pcm(
     directory: Path, staged_name: str, validated: AudioValidation,
-) -> AudioFeatures:
-    """Analyze the exact validated bytes using a bounded real FFmpeg decode.
+) -> bytes:
+    """Decode the exact validated bytes using a bounded real FFmpeg decode.
 
     This intentionally shares media_validation's open/stat and bounded process
     primitives and the same mono PCM16 decode profile. A future worker must
@@ -176,7 +178,7 @@ def extract_audio_features(
             or len(decoded) != round(validated.duration_seconds * _DECODE_RATE) * 2
         ):
             raise AudioFeatureError("Recording no longer matches validation")
-        return _extract_pcm(decoded)
+        return decoded
     except (MediaValidationError, OSError, RuntimeError):
         raise AudioFeatureError("Recording analysis unavailable") from None
     finally:
@@ -184,3 +186,21 @@ def extract_audio_features(
             os.close(file_fd)
         if dir_fd is not None:
             os.close(dir_fd)
+
+def extract_audio_features(
+    directory: Path, staged_name: str, validated: AudioValidation,
+) -> AudioFeatures:
+    """Preserve the existing acoustic-only analysis interface."""
+    return _extract_pcm(_decode_validated_pcm(directory, staged_name, validated))
+
+
+def extract_audio_and_pitch(
+    directory: Path, staged_name: str, validated: AudioValidation,
+) -> tuple[AudioFeatures, PitchAnalysis]:
+    """Internal bounded analysis; decode once, return aggregates and evidence only.
+
+    Authorize the recording and verify the staged file before invoking this
+    function. Neither the decoded PCM nor an asserted musical tonic is returned.
+    """
+    decoded = _decode_validated_pcm(directory, staged_name, validated)
+    return _extract_pcm(decoded), analyze_pitch_pcm(decoded)

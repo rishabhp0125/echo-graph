@@ -11,7 +11,7 @@ from unittest.mock import patch
 import wave
 
 from echograph.audio_features import (
-    AudioFeatureError, FEATURE_VERSION, extract_audio_features,
+    AudioFeatureError, FEATURE_VERSION, extract_audio_features, extract_audio_and_pitch,
 )
 from echograph.media_validation import validate_audio_file, validate_upload_metadata
 
@@ -71,6 +71,18 @@ class AudioFeatureTests(unittest.TestCase):
         self.assertEqual(result.windows[0].stats.silence_fraction, 0.5)
         self.assertAlmostEqual(result.windows[1].stats.silence_fraction, 1 / 3)
         self.assertEqual(result, extract_audio_features(self.directory, self.name, validation))
+
+    def test_combined_analysis_reuses_one_verified_decode(self):
+        validation = self.fixture([(0, 4000), (8000, 4000)])
+        from echograph.audio_features import _run_bounded
+        with patch("echograph.audio_features._run_bounded", wraps=_run_bounded) as decode:
+            acoustic, pitch = extract_audio_and_pitch(self.directory, self.name, validation)
+            self.assertEqual(decode.call_count, 1)
+        self.assertEqual(acoustic.sample_count, pitch.sample_count)
+        self.assertEqual(len(pitch.frames), 2)
+        self.assertTrue(all(frame.pitch_hz is None for frame in pitch.frames))
+        self.assertIsNone(pitch.tonic_hint)
+        self.assertEqual(acoustic, extract_audio_features(self.directory, self.name, validation))
 
     def test_supported_decoder_resamples_input(self):
         validation = self.fixture([(0, 12000)], rate=24000)
