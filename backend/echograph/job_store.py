@@ -3,8 +3,7 @@
 API callers resolve authenticated principals server-side. The queue is bounded
 to one job per registered recording, and the recording store already enforces
 workspace/deployment recording quotas. Worker callers must be trusted and must
-use a separate database role. Success is reserved for a future atomic result
-persistence transaction; this slice intentionally cannot mark a job completed.
+use a separate database role. Success and private input access live in the separate lease-fenced result store.
 """
 from uuid import UUID, uuid4
 
@@ -26,8 +25,8 @@ _SCOPED_SAFE_COLUMNS = ", ".join(f"j.{field}" for field in _SAFE_FIELDS)
 # key serializes duplicate enqueue attempts across processes without creating
 # duplicate jobs. A nonmember or viewer never sees a duplicate outcome.
 _ENQUEUE_SQL = text(f"""
-INSERT INTO echograph.analysis_jobs (id, workspace_id, recording_id)
-SELECT :id, r.workspace_id, r.id
+INSERT INTO echograph.analysis_jobs (id, workspace_id, recording_id, requested_by)
+SELECT :id, r.workspace_id, r.id, :principal_id
 FROM echograph.recordings r
 JOIN echograph.workspace_memberships m ON m.workspace_id=r.workspace_id
 WHERE r.workspace_id=:workspace_id AND r.id=:recording_id
@@ -143,8 +142,7 @@ RETURNING id
 class WorkerJobStore:
     """Trusted worker only: atomically claim and record safe bounded failures.
 
-    No success transition, underlying storage access, results, or deployed
-    worker is implemented in this queue slice.
+    Success and leased input access are handled by WorkerResultStore.
     """
 
     def __init__(self, engine: Engine):
