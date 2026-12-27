@@ -201,6 +201,117 @@ class StorageTests(unittest.TestCase):
                 self.fail("different root accepted")
         self.assertEqual(list(root.iterdir()), [])
 
+    def _saved_object(self):
+        key = uuid4()
+        with self.storage.stage(BytesIO(self.payload)) as (directory, name):
+            self._persist(directory, name, key)
+        return key
+
+    def _stage_saved(self, key, payload=None):
+        if payload is None:
+            payload = self.payload
+        return self.storage.stage_object(
+            key, expected_size=len(payload), expected_sha256=sha256(payload).hexdigest()
+        )
+
+    def test_stage_object_exact_private_copy_and_cleanup(self):
+        key = self._saved_object()
+        original = self.root / key.hex
+        before = original.stat()
+        with self._stage_saved(key) as (directory, name):
+            copy = directory / name
+            self.assertNotEqual(copy, original)
+            self.assertNotEqual(copy.stat().st_ino, before.st_ino)
+            self.assertEqual(copy.read_bytes(), self.payload)
+            self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(copy.stat().st_mode & 0o777, 0o400)
+        self.assertFalse(directory.exists())
+        self.assertEqual(list(self.root.iterdir()), [original])
+        self.assertEqual(original.read_bytes(), self.payload)
+        self.assertEqual(original.stat().st_ino, before.st_ino)
+        self.assertEqual(original.stat().st_mtime_ns, before.st_mtime_ns)
+
+        with self.assertRaisesRegex(RuntimeError, "analysis failed"):
+            with self._stage_saved(key) as (directory, name):
+                raise RuntimeError("analysis failed")
+        self.assertFalse(directory.exists())
+        self.assertEqual(list(self.root.iterdir()), [original])
+
+    def test_stage_object_invalid_metadata_or_missing_object(self):
+        key = self._saved_object()
+        digest = sha256(self.payload).hexdigest()
+        for wrong_key, size, expected_hash in (
+            ("../secret", len(self.payload), digest),
+            (uuid4(), len(self.payload), digest),
+            (key, True, digest), (key, 0, digest), (key, 20*1024*1024 + 1, digest),
+            (key, len(self.payload), "x" * 64), (key, len(self.payload), None),
+            (key, len(self.payload) - 1, digest), (key, len(self.payload), "0" * 64),
+        ):
+            with self.subTest(size=size), self.assertRaises(StorageError):
+                with self.storage.stage_object(
+                    wrong_key, expected_size=size, expected_sha256=expected_hash,
+                ):
+                    self.fail("invalid reference reached analysis")
+            self.assertEqual(list(self.root.iterdir()), [self.root / key.hex])
+
+    def test_stage_object_mutated_original_rejected_without_deletion(self):
+        key = self._saved_object()
+        path = self.root / key.hex
+        path.chmod(0o600)
+        changed = b"x" * len(self.payload)
+        path.write_bytes(changed)
+        path.chmod(0o400)
+        with self.assertRaisesRegex(StorageError, "^Private object verification failed$"):
+            with self._stage_saved(key):
+                self.fail("corrupt object reached analysis")
+        self.assertEqual(list(self.root.iterdir()), [path])
+        self.assertEqual(path.read_bytes(), changed)
+
+    def test_stage_object_rejects_nonregular_linked_or_public_object(self):
+        key = self._saved_object()
+        path = self.root / key.hex
+        target = self.root / "unrelated"
+        path.rename(target)
+        for make_entry, remove_entry in (
+            (lambda: path.symlink_to(target), path.unlink),
+            (lambda: os.link(target, path), path.unlink),
+            (lambda: os.mkfifo(path, 0o600), path.unlink),
+            (lambda: path.mkdir(mode=0o700), path.rmdir),
+        ):
+            with self.subTest(entry_type=str(make_entry)):
+                make_entry()
+                with self.assertRaises(StorageError):
+                    with self._stage_saved(key):
+                        self.fail("invalid object reached analysis")
+                remove_entry()
+                self.assertEqual(target.read_bytes(), self.payload)
+        target.rename(path)
+        path.chmod(0o644)
+        with self.assertRaises(StorageError):
+            with self._stage_saved(key):
+                self.fail("public object reached analysis")
+        self.assertEqual(path.read_bytes(), self.payload)
+
+    def test_stage_capacity_is_shared_and_counts_abandoned_stages(self):
+        key = self._saved_object()
+        other = PrivateStorage(self.root)
+        abandoned = self.root / ("stage-" + uuid4().hex)
+        abandoned.mkdir(mode=0o700)
+        with patch("echograph.private_storage._MAX_STAGES", 2):
+            with self._stage_saved(key) as (directory, name):
+                with self.assertRaises(StorageSizeError):
+                    with other.stage(BytesIO(self.payload)):
+                        self.fail("excess stage created")
+                with self.assertRaises(StorageSizeError):
+                    with other.stage_object(
+                        key, expected_size=len(self.payload),
+                        expected_sha256=sha256(self.payload).hexdigest(),
+                    ):
+                        self.fail("excess analysis stage created")
+                self.assertCountEqual(list(self.root.iterdir()), [self.root / key.hex, abandoned, directory])
+        self.assertCountEqual(list(self.root.iterdir()), [self.root / key.hex, abandoned])
+        # Cleanup of abandoned stages is still a separate operator/reconciliation task.
+
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg unavailable")
     def test_validator_and_storage_preserve_nonmusical_silence(self):
         wav = BytesIO()
@@ -222,6 +333,12 @@ class StorageTests(unittest.TestCase):
                 expected_size=verified.size_bytes, expected_sha256=verified.sha256_hex,
             )
         self.assertEqual((self.root / key.hex).read_bytes(), original)
+        with self.storage.stage_object(
+            key, expected_size=verified.size_bytes, expected_sha256=verified.sha256_hex,
+        ) as (directory, name):
+            self.assertEqual(validate_audio_file(directory, name, metadata), verified)
+        self.assertFalse(directory.exists())
+        self.assertEqual(list(self.root.iterdir()), [self.root / key.hex])
 
 
 if __name__ == "__main__":
