@@ -24,6 +24,7 @@ from .recording_contract import MAX_GLOBAL_RECORDINGS, MAX_GLOBAL_RECORDING_BYTE
 
 
 _CHUNK_BYTES = 65_536
+_MAX_STAGES = 4
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _CREATE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
@@ -71,6 +72,24 @@ def _key(object_key: UUID) -> str:
     if not isinstance(object_key, UUID):
         raise StorageError("Invalid private object key")
     return object_key.hex
+
+
+class _VerifiedReader:
+    """Bounded copy stream over an already opened immutable object descriptor."""
+
+    def __init__(self, fd: int, size: int):
+        self.fd = fd
+        self.expected_size = size
+        self.size = 0
+        self.digest = sha256()
+
+    def read(self, count: int) -> bytes:
+        chunk = os.read(self.fd, min(count, self.expected_size - self.size + 1))
+        self.size += len(chunk)
+        if self.size > self.expected_size:
+            raise StorageError("Private object verification failed")
+        self.digest.update(chunk)
+        return chunk
 
 
 class PrivateStorage:
@@ -127,8 +146,15 @@ class PrivateStorage:
         registered = False
         try:
             try:
-                os.mkdir(directory_name, 0o700, dir_fd=root_fd)
-                made_directory = True
+                # Reserve a bounded physical stage slot across cooperating
+                # processes, including directories left behind by a crash.
+                fcntl.flock(root_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    self._check_stage_capacity(root_fd)
+                    os.mkdir(directory_name, 0o700, dir_fd=root_fd)
+                    made_directory = True
+                finally:
+                    fcntl.flock(root_fd, fcntl.LOCK_UN)
                 directory_fd = os.open(directory_name, _DIR_FLAGS, dir_fd=root_fd)
                 dir_info = os.fstat(directory_fd)
                 if not _private_directory(dir_info):
@@ -182,6 +208,26 @@ class PrivateStorage:
                     os.close(directory_fd)
                 os.close(root_fd)
 
+    def _check_stage_capacity(self, root_fd: int) -> None:
+        count = stages = 0
+        with os.scandir(root_fd) as entries:
+            for entry in entries:
+                count += 1
+                if count > MAX_GLOBAL_RECORDINGS + _MAX_STAGES:
+                    raise StorageError("Private storage requires cleanup")
+                if not re.fullmatch(r"stage-[a-f0-9]{32}", entry.name):
+                    continue
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    # A cooperating caller may be removing its own stage.
+                    continue
+                if not _private_directory(info):
+                    raise StorageError("Private storage requires cleanup")
+                stages += 1
+                if stages >= _MAX_STAGES:
+                    raise StorageSizeError("Private staging capacity reached")
+
     def _check_capacity(self, root_fd: int, incoming: int) -> None:
         # Count committed objects and abandoned pending files alike. All
         # persist calls serialize on the root descriptor; never follow links.
@@ -192,7 +238,7 @@ class PrivateStorage:
                 name = entry.name
                 if re.fullmatch(r"stage-[a-f0-9]{32}", name) and _private_directory(info):
                     stages += 1
-                    if stages > 4:
+                    if stages > _MAX_STAGES:
                         raise StorageError("Private storage requires cleanup")
                     continue
                 if not re.fullmatch(r"(?:[a-f0-9]{32}|\.pending-[a-f0-9]{32})", name) or not _private_file(info):
@@ -291,6 +337,58 @@ class PrivateStorage:
                 for fd in (out_fd, file_fd, directory_fd, root_fd):
                     if fd is not None:
                         os.close(fd)
+
+    @contextmanager
+    def stage_object(
+        self, object_key: UUID, *, expected_size: int, expected_sha256: str,
+    ) -> Iterator[tuple[Path, str]]:
+        """Return an ephemeral verified copy for internal authorized analysis.
+
+        The caller must resolve the key and expected metadata from the current
+        access-controlled recording row, never from a client-supplied path or
+        object key. No bytes are passed to analysis until size, digest and
+        opened-object identity are verified. The original is never modified or
+        deleted; the generated stage is private and cleaned on context exit.
+        This is not a playback, URL or external read endpoint. Authorization
+        and any final revocation checks remain the service's responsibility.
+        """
+        destination = _key(object_key)
+        if (
+            type(expected_size) is not int or not 0 < expected_size <= MAX_FILE_BYTES
+            or not isinstance(expected_sha256, str) or not _SHA256.fullmatch(expected_sha256)
+        ):
+            raise StorageError("Invalid private object metadata")
+        root_fd = self._open_root()
+        file_fd = None
+        try:
+            try:
+                file_fd = os.open(destination, _READ_FLAGS, dir_fd=root_fd)
+                before = os.fstat(file_fd)
+                if not _private_file(before) or before.st_size != expected_size:
+                    raise StorageError("Private object verification failed")
+            except OSError:
+                raise StorageError("Private object unavailable") from None
+            reader = _VerifiedReader(file_fd, expected_size)
+            # stage() bounds and protects the copy independently. If checks
+            # fail this context unwinds before yielding anything downstream.
+            with self.stage(reader) as staged:
+                try:
+                    after = os.fstat(file_fd)
+                    if (
+                        reader.size != expected_size or reader.digest.hexdigest() != expected_sha256
+                        or not _private_file(after)
+                        or _fingerprint(after) != _fingerprint(before)
+                    ):
+                        raise StorageError("Private object verification failed")
+                except OSError:
+                    raise StorageError("Private object verification failed") from None
+                os.close(file_fd)
+                file_fd = None
+                yield staged
+        finally:
+            if file_fd is not None:
+                os.close(file_fd)
+            os.close(root_fd)
 
     def delete(self, object_key: UUID) -> None:
         """Remove this caller-authorized object, if present, without following links."""
