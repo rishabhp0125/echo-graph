@@ -57,7 +57,7 @@ allocations AS (
            count(*) FILTER (WHERE workspace_id=:workspace_id) AS workspace_count,
            coalesce(sum(size_bytes) FILTER (WHERE workspace_id=:workspace_id), 0) AS workspace_bytes,
            coalesce(bool_or(workspace_id=:workspace_id AND sha256_hex=:sha256_hex), false) AS duplicate
-    FROM echograph.recordings
+    FROM echograph.recording_allocations
     WHERE EXISTS (SELECT 1 FROM allowed)
 ),
 decision AS (

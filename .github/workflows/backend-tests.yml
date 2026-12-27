@@ -49,6 +49,7 @@ jobs:
           psql -v ON_ERROR_STOP=1 -f backend/migrations/004_analysis_jobs.sql
           psql -v ON_ERROR_STOP=1 -f backend/migrations/005_analysis_results.sql
           psql -v ON_ERROR_STOP=1 -f backend/migrations/006_retrieval_vectors.sql
+          psql -v ON_ERROR_STOP=1 -f backend/migrations/007_recording_deletion.sql
       - name: Verify actual media decoder toolchain
         run: |
           if ! command -v ffmpeg || ! command -v ffprobe; then
