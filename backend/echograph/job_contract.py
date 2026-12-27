@@ -13,7 +13,7 @@ ANALYSIS_RETRY_SECONDS = 30
 class JobStatus(StrEnum):
     QUEUED = "queued"
     RUNNING = "running"
-    SUCCEEDED = "succeeded"  # Reserved until atomic durable result persistence exists.
+    SUCCEEDED = "succeeded"
     FAILED = "failed"
 
 
