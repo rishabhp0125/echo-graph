@@ -1,5 +1,7 @@
 import asyncio
+from hashlib import sha256
 import os
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
@@ -9,6 +11,7 @@ from sqlalchemy import text
 
 from echograph import main, local_worker
 from echograph.analysis_worker import Outcome
+from echograph.workspace_store import WorkspaceStore
 
 
 LOCAL_URL = "postgresql+psycopg://local_test:placeholder@127.0.0.1/echograph_test"
@@ -73,7 +76,7 @@ class LocalRuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "verification failed"):
             main.verify_local_role(engine, main.API_ROLE)
 
-    def test_default_does_not_wire_analysis(self):
+    def test_default_does_not_wire_analysis_or_graph(self):
         env = dict(ENV, ECHO_LOCAL_ANALYSIS="0")
         with patch.dict(os.environ, env, clear=True), patch.object(main, "_engine"), \
                 patch.object(main, "local_storage"), patch.object(main, "verify_local_role") as verify, \
@@ -83,6 +86,7 @@ class LocalRuntimeTests(unittest.TestCase):
             self.assertNotIn("analysis_job_store", create.call_args.kwargs)
             self.assertNotIn("analysis_result_store", create.call_args.kwargs)
             self.assertNotIn("retrieval_vector_store", create.call_args.kwargs)
+            self.assertNotIn("graph_store", create.call_args.kwargs)
 
     def test_opt_in_api_wiring_and_loopback_boundary(self):
         with patch.dict(os.environ, ENV, clear=True), patch.object(main, "_engine") as engine, \
@@ -93,6 +97,9 @@ class LocalRuntimeTests(unittest.TestCase):
         self.assertIn("/health", paths)
         self.assertTrue(any("analysis" in path for path in paths))
         self.assertTrue(any(path.endswith("/similar") for path in paths))
+        self.assertIn("/api/workspaces/{workspace_id}/projects", paths)
+        self.assertIn("/api/workspaces/{workspace_id}/projects/{project_id}/ideas/{idea_id}/versions", paths)
+        self.assertIn("/api/workspaces/{workspace_id}/projects/{project_id}/ideas/{idea_id}/links", paths)
         async def request(host):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=(host, 50000)),
                                          base_url="http://local-test") as client:
@@ -182,6 +189,109 @@ class LocalRoleIntegrationTests(unittest.TestCase):
             try:
                 with admin.begin() as conn:
                     conn.execute(text(f"DROP ROLE IF EXISTS {name}"))
+            finally:
+                admin.dispose()
+
+
+    def test_real_local_graph_endpoints_and_revocation(self):
+        # A real restricted login and the actual app factory; only the external
+        # identity provider is replaced with a deterministic test identity map.
+        admin_url = main.database_url(os.environ["TEST_DATABASE_URL"])
+        self.assertIn(admin_url.host, {"localhost", "127.0.0.1", "::1"})
+        self.assertFalse(admin_url.query)
+        self.assertEqual(admin_url.database, "echograph_test")
+        if admin_url.host == "localhost":
+            admin_url = admin_url.set(host="127.0.0.1")
+        admin = main._engine(admin_url, local_analysis=True)
+        login = "eg_graph_test_" + uuid4().hex
+        password = uuid4().hex
+        runtime_url = admin_url.set(username=login, password=password)
+        runtime = None
+        workspace = None
+        owner, viewer, outsider = uuid4(), uuid4(), uuid4()
+        records = [uuid4(), uuid4()]
+        try:
+            with admin.begin() as conn:
+                conn.execute(text(f"CREATE ROLE {login} LOGIN INHERIT PASSWORD '{password}'"))
+                conn.execute(text(f"GRANT {main.API_ROLE} TO {login}"))
+            workspace = WorkspaceStore(admin).create_workspace(owner, "Graph runtime test")["id"]
+            with admin.begin() as conn:
+                conn.execute(text("""INSERT INTO echograph.workspace_memberships
+                    (workspace_id,user_id,role,active) VALUES (:w,:p,'viewer',true)"""),
+                    {"w": workspace, "p": viewer})
+                for recording in records:
+                    # Metadata-only fixtures: no recordings or private audio used.
+                    conn.execute(text("""INSERT INTO echograph.recordings
+                        (id,workspace_id,uploader_id,object_key,filename,title,content_type,
+                        rights_attested,size_bytes,sha256_hex,duration_seconds,sample_rate,
+                        channels,codec,format)
+                        VALUES(:r,:w,:p,:k,'test.wav','Metadata only','audio/wav',true,
+                        44,:h,1,8000,1,'pcm_s16le','wav')"""),
+                        {"r": recording, "w": workspace, "p": owner, "k": uuid4(),
+                         "h": sha256(recording.bytes).hexdigest()})
+            runtime = main._engine(runtime_url, local_analysis=True)
+            identities = {"owner-test": owner, "viewer-test": viewer, "outsider-test": outsider}
+            with TemporaryDirectory() as storage:
+                env = dict(ENV, DATABASE_URL=runtime_url.render_as_string(hide_password=False),
+                           ECHO_LOCAL_STORAGE_ROOT=storage)
+                with patch.dict(os.environ, env, clear=True), \
+                        patch.object(main, "_engine", return_value=runtime), \
+                        patch.object(main, "SupabaseAuthVerifier", return_value=identities.get):
+                    app = main.create_app_from_env()
+                async def run():
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 50000)),
+                        base_url="http://local-test",
+                    ) as client:
+                        async def call(method, path, identity="owner-test", **kwargs):
+                            headers = {"Authorization": f"Bearer {identity}"} if identity else {}
+                            return await client.request(method, path, headers=headers, **kwargs)
+                        projects = f"/api/workspaces/{workspace}/projects"
+                        self.assertEqual((await call("GET", projects, None)).status_code, 401)
+                        denied = await call("GET", projects, "outsider-test")
+                        self.assertEqual(denied.status_code, 404)
+                        self.assertEqual(denied.headers["Cache-Control"], "no-store")
+                        project = await call("POST", projects, json={"name": "Project"})
+                        self.assertEqual(project.status_code, 201)
+                        ideas = projects + "/" + project.json()["id"] + "/ideas"
+                        idea = await call("POST", ideas, json={"name": "Idea"})
+                        self.assertEqual(idea.status_code, 201)
+                        path = ideas + "/" + idea.json()["id"]
+                        version_ids = []
+                        for recording in records:
+                            result = await call("POST", path + "/versions",
+                                                json={"recording_id": str(recording)})
+                            self.assertEqual(result.status_code, 201)
+                            version_ids.append(result.json()["version_id"])
+                        edge = {"parent_id": version_ids[0], "child_id": version_ids[1]}
+                        self.assertEqual((await call("POST", path + "/links", json=edge)).status_code, 204)
+                        self.assertEqual((await call("POST", path + "/links",
+                            json={"parent_id": version_ids[1], "child_id": version_ids[0]})).status_code, 404)
+                        view = await call("GET", path + "/versions", "viewer-test")
+                        self.assertEqual(view.status_code, 200)
+                        self.assertEqual(view.headers["Cache-Control"], "no-store")
+                        self.assertEqual(view.json()["links"], [dict(edge, state="manual")])
+                        self.assertEqual({v["recording_id"] for v in view.json()["versions"]},
+                                         {str(recording) for recording in records})
+                        self.assertEqual((await call("POST", projects, "viewer-test",
+                                                      json={"name": "Denied"})).status_code, 404)
+                        with admin.begin() as conn:
+                            conn.execute(text("""UPDATE echograph.workspace_memberships SET active=false
+                                WHERE workspace_id=:w AND user_id=:p"""), {"w": workspace, "p": viewer})
+                        self.assertEqual((await call("GET", path + "/versions", "viewer-test")).status_code, 404)
+                        self.assertEqual((await call("GET", path + "/versions", "outsider-test")).status_code, 404)
+                asyncio.run(run())
+        finally:
+            if runtime is not None:
+                runtime.dispose()
+            try:
+                with admin.begin() as conn:
+                    if workspace is not None:
+                        conn.execute(text("DELETE FROM echograph.recordings WHERE workspace_id=:w"),
+                                     {"w": workspace})
+                        conn.execute(text("DELETE FROM echograph.workspaces WHERE id=:w"),
+                                     {"w": workspace})
+                    conn.execute(text(f"DROP ROLE IF EXISTS {login}"))
             finally:
                 admin.dispose()
 

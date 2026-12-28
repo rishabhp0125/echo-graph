@@ -1,4 +1,4 @@
-"""Environment-configured API; analysis/retrieval is explicit local opt-in."""
+"""Environment-configured API; analysis/retrieval/graph are explicit local opt-in."""
 import os
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -137,6 +137,7 @@ def create_app_from_env():
             options["recording_store"] = RecordingStore(engine)
         if enabled:
             from .job_store import JobStore
+            from .graph_store import GraphStore
             from .result_store import ResultStore
             from .retrieval_vector_store import RetrievalVectorStore
             verify_local_role(engine, API_ROLE)
@@ -144,6 +145,7 @@ def create_app_from_env():
                 analysis_job_store=JobStore(engine),
                 analysis_result_store=ResultStore(engine),
                 retrieval_vector_store=RetrievalVectorStore(engine),
+                graph_store=GraphStore(engine),
             )
 
         app = create_app(WorkspaceStore(engine), verifier, frontend_origin=origin, **options)
