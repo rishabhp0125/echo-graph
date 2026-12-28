@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { RequestError } from './api';
+import SearchPanel from './SearchPanel';
 import type { Client, Session, Workspace, Recording } from './api';
 
 function message(error: unknown): string {
@@ -100,7 +101,7 @@ function Recordings({ client, session, workspace, onExpired }: {
       if (!controller.signal.aborted) {
         form.reset();
         setAttested(false);
-        setNotice('Recording saved. Analysis is not available yet.');
+        setNotice('Recording saved. Retrieval requires completed analysis.');
         setRefresh(value => value + 1);
       }
     } catch (err) {
@@ -141,6 +142,8 @@ function Recordings({ client, session, workspace, onExpired }: {
         <li key={item.id}><strong>{item.title}</strong><span>{item.filename}</span>
           <span>{item.duration_seconds.toFixed(2)} s · {item.sample_rate.toLocaleString()} Hz · {item.channels === 1 ? 'Mono' : 'Stereo'}</span></li>)}</ul> :
           !error && <p>No recordings yet.</p>}
+    {!loading && records.length > 0 && <SearchPanel key={refresh} client={client} session={session}
+      workspaceId={workspace.id} records={records} onExpired={onExpired} />}
   </section>;
 }
 
@@ -213,7 +216,7 @@ function Workspaces({ client, session, onExpired }: { client: Client; session: S
           onClick={() => setSelectedId(item.id)}>{item.name}</button></li>)}</ul> :
       !error && <p>No workspaces yet.</p>}
   </section>
-  {selected && <Recordings key={selected.id} client={client} session={session} workspace={selected} onExpired={onExpired} />}
+  {selected && <Recordings key={selected.id + ":" + refresh} client={client} session={session} workspace={selected} onExpired={onExpired} />}
   </>;
 }
 

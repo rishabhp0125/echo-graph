@@ -5,6 +5,27 @@ export type Recording = Readonly<{
   content_type: string; size_bytes: number; duration_seconds: number;
   sample_rate: number; channels: number; codec: string; format: string; created_at: string;
 }>;
+export type SearchComponent = 'acoustic' | 'pitch_class';
+export type SearchOptions = Readonly<{
+  component: SearchComponent; limit: number; transposition_invariant: boolean;
+}>;
+export type SearchMatch = Readonly<{
+  recording_id: string; analysis_span_seconds: readonly [number, number]; selected_distance: number;
+  evidence: Readonly<{ version: 'acoustic-pitch-class-v1'; acoustic_distance: number | null;
+    pitch_class_distance: number | null; candidate_rotation: number | null }>;
+}>;
+export type SearchResult = Readonly<{
+  status: 'ranked' | 'insufficient_query_evidence' | 'no_comparable_candidates';
+  component: SearchComponent; transposition_invariant: boolean;
+  source_span_seconds: readonly [number, number] | null;
+  matches: readonly SearchMatch[]; limitations: readonly string[];
+}>;
+const RETRIEVAL_LIMITATIONS = [
+  'whole_analyzed_recording_not_matched_passage',
+  'indexed_candidates_only',
+  'acoustic_statistics_and_optional_unordered_pitch_classes',
+  'distances_not_calibrated_match_confidence',
+] as const;
 export const MAX_RECORDING_BYTES = 20 * 1024 * 1024;
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 export type Session = Readonly<{ accessToken: string; expiresAt: number }>;
@@ -122,6 +143,61 @@ function recording(value: unknown, workspaceId: string): Recording {
     codec: value.codec, format: value.format, created_at: value.created_at,
   };
 }
+function unavailable(): never { throw new RequestError('unavailable'); }
+function exactKeys(row: Record<string, unknown>, keys: readonly string[]): boolean {
+  return Object.keys(row).length === keys.length && keys.every(key => Object.hasOwn(row, key));
+}
+function span(value: unknown): readonly [number, number] {
+  if (!Array.isArray(value) || value.length !== 2 || value[0] !== 0 ||
+      typeof value[1] !== 'number' || !Number.isFinite(value[1]) ||
+      value[1] <= 0 || value[1] > 300) unavailable();
+  return [0, value[1]];
+}
+function distance(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) unavailable();
+  return value;
+}
+function nullableDistance(value: unknown): number | null {
+  return value === null ? null : distance(value);
+}
+function searchResult(value: unknown, sourceId: string, expected: SearchOptions): SearchResult {
+  if (!record(value) || !exactKeys(value, [
+    'status', 'component', 'transposition_invariant', 'source_span_seconds', 'matches', 'limitations',
+  ]) || (value.status !== 'ranked' && value.status !== 'insufficient_query_evidence' &&
+    value.status !== 'no_comparable_candidates') || value.component !== expected.component ||
+    value.transposition_invariant !== expected.transposition_invariant ||
+    !Array.isArray(value.matches) || value.matches.length > expected.limit ||
+    !Array.isArray(value.limitations) || value.limitations.length !== RETRIEVAL_LIMITATIONS.length ||
+    !RETRIEVAL_LIMITATIONS.every((item, i) => (value.limitations as unknown[])[i] === item)) unavailable();
+  const sourceSpan = value.source_span_seconds === null ? null : span(value.source_span_seconds);
+  if ((value.status === 'ranked') !== (value.matches.length > 0) ||
+      (value.status === 'insufficient_query_evidence') !== (sourceSpan === null)) unavailable();
+  const seen = new Set([sourceId.toLowerCase()]);
+  let previous = -1;
+  const matches: SearchMatch[] = value.matches.map(item => {
+    if (!record(item) || !exactKeys(item, ['recording_id', 'analysis_span_seconds', 'selected_distance', 'evidence']) ||
+        typeof item.recording_id !== 'string' || !uuid.test(item.recording_id) ||
+        seen.has(item.recording_id.toLowerCase()) || !record(item.evidence) ||
+        !exactKeys(item.evidence, ['version', 'acoustic_distance', 'pitch_class_distance', 'candidate_rotation']) ||
+        item.evidence.version !== 'acoustic-pitch-class-v1') unavailable();
+    seen.add(item.recording_id.toLowerCase());
+    const acoustic = nullableDistance(item.evidence.acoustic_distance);
+    const pitch = nullableDistance(item.evidence.pitch_class_distance);
+    const rotation = item.evidence.candidate_rotation;
+    if (rotation !== null && (typeof rotation !== 'number' || !Number.isInteger(rotation) ||
+        rotation < 0 || rotation > 11 || (!expected.transposition_invariant && rotation !== 0))) unavailable();
+    if ((pitch === null) !== (rotation === null)) unavailable();
+    const selected = distance(item.selected_distance);
+    if (selected !== (expected.component === 'acoustic' ? acoustic : pitch) || selected < previous) unavailable();
+    previous = selected;
+    return { recording_id: item.recording_id, analysis_span_seconds: span(item.analysis_span_seconds),
+      selected_distance: selected, evidence: {version: 'acoustic-pitch-class-v1',
+      acoustic_distance: acoustic, pitch_class_distance: pitch, candidate_rotation: rotation} };
+  });
+  return {status: value.status, component: expected.component,
+    transposition_invariant: expected.transposition_invariant, source_span_seconds: sourceSpan,
+    matches, limitations: [...RETRIEVAL_LIMITATIONS]};
+}
 function validWorkspaceId(value: string): string {
   if (typeof value !== 'string' || !uuid.test(value)) throw new RequestError('invalid');
   return value;
@@ -207,6 +283,31 @@ export function makeClient(config: Config, send = fetch, now = Date.now) {
       const value = await json(response);
       if (!Array.isArray(value) || value.length > 50) throw new RequestError('unavailable');
       return value.map(item => recording(item, id));
+    },
+    async indexRecording(session: Session, workspaceId: string, recordingId: string, signal?: AbortSignal): Promise<void> {
+      const path = '/api/workspaces/' + validWorkspaceId(workspaceId) + '/recordings/' +
+        validWorkspaceId(recordingId) + '/retrieval-index';
+      const response = await request(config.apiOrigin + path, {
+        method: 'POST', headers: {Authorization: authorization(session)},
+      }, signal, true);
+      if (response.status !== 204) unavailable();
+    },
+    async searchRecording(session: Session, workspaceId: string, recordingId: string,
+                          options: SearchOptions, signal?: AbortSignal): Promise<SearchResult> {
+      const path = '/api/workspaces/' + validWorkspaceId(workspaceId) + '/recordings/' +
+        validWorkspaceId(recordingId) + '/similar';
+      if (!options || !['acoustic', 'pitch_class'].includes(options.component) ||
+          !Number.isInteger(options.limit) || options.limit < 1 || options.limit > 10 ||
+          typeof options.transposition_invariant !== 'boolean' ||
+          (options.transposition_invariant && options.component !== 'pitch_class')) throw new RequestError('invalid');
+      const expected: SearchOptions = {component: options.component, limit: options.limit,
+        transposition_invariant: options.transposition_invariant};
+      const query = new URLSearchParams({component: expected.component, limit: String(expected.limit),
+        transposition_invariant: String(expected.transposition_invariant)});
+      const response = await request(config.apiOrigin + path + '?' + query, {
+        method: 'GET', headers: {Authorization: authorization(session), Accept: 'application/json'},
+      }, signal, true);
+      return searchResult(await json(response), recordingId, expected);
     },
     async uploadRecording(session: Session, workspaceId: string, file: File, title: string,
                           authorized: boolean, signal?: AbortSignal): Promise<Recording> {
