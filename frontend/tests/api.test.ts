@@ -210,3 +210,38 @@ describe('private whole-recording retrieval', () => {
       .rejects.toMatchObject({code: 'forbidden'});
   });
 });
+
+describe('analysis lifecycle requests', () => {
+  const rid = '24bbc127-9798-43fd-8469-90aa513ecaed';
+  const job = {id: 'bddf100d-1111-4222-8333-123456789abc', workspace_id: workspace.id,
+    recording_id: rid, status: 'queued', attempts: 0, failure_code: null,
+    created_at: '2026-12-26T00:00:00Z', updated_at: '2026-12-26T00:00:00Z'};
+  it('explicitly enqueues and reads status with scoped bearer requests', async () => {
+    const send = mockSend(job, 202);
+    expect(await makeClient(config, send, now).enqueueAnalysis(session, workspace.id, rid)).toEqual(job);
+    expect(send.mock.calls[0]).toEqual([
+      `http://localhost:8000/api/workspaces/${workspace.id}/recordings/${rid}/analysis`,
+      expect.objectContaining({method: 'POST', cache: 'no-store', redirect: 'error',
+        headers: {Authorization: 'Bearer ' + session.accessToken, Accept: 'application/json'}}),
+    ]);
+    const get = mockSend(job);
+    expect(await makeClient(config, get, now).getAnalysisStatus(session, workspace.id, rid)).toEqual(job);
+    expect(get.mock.calls[0][1]?.method).toBe('GET');
+  });
+  it('rejects unrelated, malformed and unexpectedly extended responses', async () => {
+    for (const row of [{...job, workspace_id: rid}, {...job, recording_id: workspace.id},
+      {...job, attempts: 4}, {...job, status: 'complete'}, {...job, token: 'discard'}, {...job, failure_code: 'unknown'},
+      {...job, updated_at: '2000-01-01T00:00:00Z'}]) {
+      await expect(makeClient(config, mockSend(row), now).getAnalysisStatus(session, workspace.id, rid))
+        .rejects.toMatchObject({code: 'unavailable'});
+    }
+  });
+  it('rejects unknown or denied jobs without leaking response data', async () => {
+    const send = mockSend({detail: 'hidden'}, 404);
+    await expect(makeClient(config, send, now).getAnalysisStatus(session, workspace.id, rid))
+      .rejects.toMatchObject({code: 'forbidden'});
+    await expect(makeClient(config, send, now).enqueueAnalysis(session, workspace.id, '../bad'))
+      .rejects.toMatchObject({code: 'invalid'});
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+});

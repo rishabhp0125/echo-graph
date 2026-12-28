@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import App from '../src/App';
 import { RequestError } from '../src/api';
-import type { Client, Session, Workspace, Recording, SearchOptions, SearchResult } from '../src/api';
+import type { Client, Session, Workspace, Recording, AnalysisJob, SearchOptions, SearchResult } from '../src/api';
 
 const workspace = { id: 'd2719daf-bc2f-49cf-b40c-bd2d4fef7504', name: 'Private workspace' };
 const recording: Recording = {
@@ -12,6 +12,8 @@ const recording: Recording = {
   size_bytes: 4, duration_seconds: 0.5, sample_rate: 8000, channels: 1,
   codec: 'pcm_s16le', format: 'wav', created_at: '2026-12-26T00:00:00Z',
 };
+const job: AnalysisJob = {id:'bddf100d-1111-4222-8333-123456789abc', workspace_id:workspace.id, recording_id:recording.id,
+  status:'queued', attempts:0, failure_code:null, created_at:'2026-12-26T00:00:00Z', updated_at:'2026-12-26T00:00:00Z'};
 function mockedClient() {
   const session: Session = { accessToken: 'test-access-token', expiresAt: Date.now() + 60_000 };
   return {
@@ -20,6 +22,8 @@ function mockedClient() {
     listWorkspaces: vi.fn(async (): Promise<Workspace[]> => [workspace]),
     createWorkspace: vi.fn(async () => ({ id: workspace.id, name: 'New workspace' })),
     listRecordings: vi.fn(async (_session: Session, _workspaceId: string, _signal?: AbortSignal): Promise<Recording[]> => []),
+    enqueueAnalysis: vi.fn(async (_session: Session, _workspaceId: string, _recordingId: string, _signal?: AbortSignal): Promise<AnalysisJob> => job),
+    getAnalysisStatus: vi.fn(async (_session: Session, _workspaceId: string, _recordingId: string, _signal?: AbortSignal): Promise<AnalysisJob> => job),
     indexRecording: vi.fn(async (_session: Session, _workspaceId: string, _recordingId: string, _signal?: AbortSignal): Promise<void> => {}),
     searchRecording: vi.fn(async (_session: Session, _workspaceId: string, _recordingId: string, _options: SearchOptions, _signal?: AbortSignal): Promise<SearchResult> => searchResult),
     uploadRecording: vi.fn(async (_session: Session, _workspaceId: string, _file: File, _title: string, _authorized: boolean, _signal?: AbortSignal): Promise<Recording> => recording),
@@ -209,7 +213,7 @@ describe('private whole-recording retrieval', () => {
   it('explicitly indexes or searches a selected private recording and displays measured evidence', async () => {
     const client = mockedClient();
     await enterLibrary(client);
-    expect(screen.getByText(/Requires an analysis-enabled environment/)).toBeTruthy();
+    expect(screen.getByText(/Only indexed recordings are compared|whole-recording baseline/)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', {name:'Index selected recording'}));
     expect(await screen.findByText('Index updated for selected recording.')).toBeTruthy();
     expect(client.indexRecording).toHaveBeenCalledWith(expect.anything(),workspace.id,recording.id,expect.any(AbortSignal));
@@ -260,5 +264,21 @@ describe('private whole-recording retrieval', () => {
     expect(signal.aborted).toBe(true);
     resolve(searchResult);
     expect(screen.queryByText('Selected distance: 0.250')).toBeNull();
+  });
+});
+
+describe('analysis panel integration', () => {
+  it('only queues on explicit action and clears status on refresh', async () => {
+    const client = mockedClient();
+    await enterLibrary(client);
+    expect(client.enqueueAnalysis).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByLabelText('Recording to analyze'), {target:{value:recording.id}});
+    fireEvent.click(screen.getByRole('button', {name:'Request analysis'}));
+    expect(await screen.findByText('Analysis status: Queued')).toBeTruthy();
+    expect(client.enqueueAnalysis).toHaveBeenCalledWith(expect.anything(),workspace.id,recording.id,expect.any(AbortSignal));
+    expect(client.getAnalysisStatus).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', {name:'Refresh recordings'}));
+    await screen.findByLabelText('Recording to analyze');
+    expect(screen.queryByText('Analysis status: Queued')).toBeNull();
   });
 });

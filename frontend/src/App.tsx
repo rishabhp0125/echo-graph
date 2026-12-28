@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { RequestError } from './api';
 import SearchPanel from './SearchPanel';
+import AnalysisPanel from './AnalysisPanel';
+import LibraryFilter from './LibraryFilter';
 import type { Client, Session, Workspace, Recording } from './api';
 
 function message(error: unknown): string {
@@ -138,11 +140,11 @@ function Recordings({ client, session, workspace, onExpired }: {
     {notice && <p role="status">{notice}</p>}
     {error && <p role="alert" className="error">{error}</p>}
     {loading ? <p role="status">Loading recordings…</p> :
-      records.length ? <ul className="recording-list">{records.map(item =>
-        <li key={item.id}><strong>{item.title}</strong><span>{item.filename}</span>
-          <span>{item.duration_seconds.toFixed(2)} s · {item.sample_rate.toLocaleString()} Hz · {item.channels === 1 ? 'Mono' : 'Stereo'}</span></li>)}</ul> :
+      records.length ? <LibraryFilter key={workspace.id + ':' + refresh} workspaceId={workspace.id} records={records} /> :
           !error && <p>No recordings yet.</p>}
-    {!loading && records.length > 0 && <SearchPanel key={refresh} client={client} session={session}
+    {!loading && records.length > 0 && <AnalysisPanel key={"analysis:" + refresh} client={client} session={session}
+      workspaceId={workspace.id} records={records} onExpired={onExpired} />}
+    {!loading && records.length > 0 && <SearchPanel key={"search:" + refresh} client={client} session={session}
       workspaceId={workspace.id} records={records} onExpired={onExpired} />}
   </section>;
 }
