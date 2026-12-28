@@ -194,12 +194,16 @@ def create_app(
     analysis_job_store=None,
     analysis_result_store=None,
     retrieval_vector_store=None,
+    graph_store=None,
 ) -> FastAPI:
     """Create an app with trusted persistence and identity dependencies."""
     app = FastAPI(title="EchoGraph API", debug=False)
     bearer = HTTPBearer(auto_error=False)
     budget = auth_budget if auth_budget is not None else RequestBudget(60, 2)
     app.add_middleware(WorkspaceBodyLimit)
+    if graph_store is not None:
+        from .graph_api import GraphBodyLimit
+        app.add_middleware(GraphBodyLimit)
     if frontend_origin:
         parsed = urlsplit(frontend_origin)
         if (parsed.scheme not in {"http", "https"} or not parsed.hostname
@@ -304,4 +308,7 @@ def create_app(
     if analysis_result_store is not None:
         from .search_api import register_recording_search
         register_recording_search(app, analysis_result_store, retrieval_vector_store, principal)
+    if graph_store is not None:
+        from .graph_api import register_graph
+        register_graph(app, graph_store, principal)
     return app
