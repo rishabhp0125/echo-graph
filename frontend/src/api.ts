@@ -5,6 +5,12 @@ export type Recording = Readonly<{
   content_type: string; size_bytes: number; duration_seconds: number;
   sample_rate: number; channels: number; codec: string; format: string; created_at: string;
 }>;
+export type AnalysisJob = Readonly<{
+  id: string; workspace_id: string; recording_id: string;
+  status: 'queued' | 'running' | 'succeeded' | 'failed';
+  attempts: number; failure_code: 'decode_failed' | 'processing_failed' | 'lease_expired' | null;
+  created_at: string; updated_at: string;
+}>;
 export type SearchComponent = 'acoustic' | 'pitch_class';
 export type SearchOptions = Readonly<{
   component: SearchComponent; limit: number; transposition_invariant: boolean;
@@ -147,6 +153,22 @@ function unavailable(): never { throw new RequestError('unavailable'); }
 function exactKeys(row: Record<string, unknown>, keys: readonly string[]): boolean {
   return Object.keys(row).length === keys.length && keys.every(key => Object.hasOwn(row, key));
 }
+function analysisJob(value: unknown, workspaceId: string, recordingId: string): AnalysisJob {
+  if (!record(value) || !exactKeys(value, ['id', 'workspace_id', 'recording_id', 'status',
+      'attempts', 'failure_code', 'created_at', 'updated_at']) ||
+      typeof value.id !== 'string' || !uuid.test(value.id) ||
+      value.workspace_id !== workspaceId || value.recording_id !== recordingId ||
+      (value.status !== 'queued' && value.status !== 'running' && value.status !== 'succeeded' && value.status !== 'failed') ||
+      typeof value.attempts !== 'number' || !Number.isInteger(value.attempts) || value.attempts < 0 || value.attempts > 3 ||
+      (value.failure_code !== null && value.failure_code !== 'decode_failed' &&
+        value.failure_code !== 'processing_failed' && value.failure_code !== 'lease_expired') ||
+      typeof value.created_at !== 'string' || typeof value.updated_at !== 'string' ||
+      !Number.isFinite(Date.parse(value.created_at)) || !Number.isFinite(Date.parse(value.updated_at)) ||
+      Date.parse(value.updated_at) < Date.parse(value.created_at)) unavailable();
+  return {id: value.id, workspace_id: workspaceId, recording_id: recordingId,
+    status: value.status, attempts: value.attempts, failure_code: value.failure_code,
+    created_at: value.created_at, updated_at: value.updated_at};
+}
 function span(value: unknown): readonly [number, number] {
   if (!Array.isArray(value) || value.length !== 2 || value[0] !== 0 ||
       typeof value[1] !== 'number' || !Number.isFinite(value[1]) ||
@@ -283,6 +305,24 @@ export function makeClient(config: Config, send = fetch, now = Date.now) {
       const value = await json(response);
       if (!Array.isArray(value) || value.length > 50) throw new RequestError('unavailable');
       return value.map(item => recording(item, id));
+    },
+    async enqueueAnalysis(session: Session, workspaceId: string, recordingId: string, signal?: AbortSignal): Promise<AnalysisJob> {
+      const path = '/api/workspaces/' + validWorkspaceId(workspaceId) + '/recordings/' +
+        validWorkspaceId(recordingId) + '/analysis';
+      const response = await request(config.apiOrigin + path, {
+        method: 'POST', headers: {Authorization: authorization(session), Accept: 'application/json'},
+      }, signal, true);
+      if (response.status !== 202) unavailable();
+      return analysisJob(await json(response), workspaceId, recordingId);
+    },
+    async getAnalysisStatus(session: Session, workspaceId: string, recordingId: string, signal?: AbortSignal): Promise<AnalysisJob> {
+      const path = '/api/workspaces/' + validWorkspaceId(workspaceId) + '/recordings/' +
+        validWorkspaceId(recordingId) + '/analysis';
+      const response = await request(config.apiOrigin + path, {
+        method: 'GET', headers: {Authorization: authorization(session), Accept: 'application/json'},
+      }, signal, true);
+      if (response.status !== 200) unavailable();
+      return analysisJob(await json(response), workspaceId, recordingId);
     },
     async indexRecording(session: Session, workspaceId: string, recordingId: string, signal?: AbortSignal): Promise<void> {
       const path = '/api/workspaces/' + validWorkspaceId(workspaceId) + '/recordings/' +
