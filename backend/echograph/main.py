@@ -13,6 +13,7 @@ from .workspace_store import WorkspaceStore
 LOOPBACK = frozenset({"127.0.0.1", "::1"})
 API_ROLE = "echograph_workspace_runtime"
 WORKER_ROLE = "echograph_analysis_worker_runtime"
+DELETION_ROLE = "echograph_deletion_worker_runtime"
 
 # Check the actual connected login, its effective inherited role and endpoint.
 # Extra role memberships are not permitted; direct grants remain the local
@@ -74,7 +75,7 @@ def _engine(url, *, local_analysis=False):
 
 
 def verify_local_role(engine, required_role):
-    if required_role not in {API_ROLE, WORKER_ROLE}:
+    if required_role not in {API_ROLE, WORKER_ROLE, DELETION_ROLE}:
         raise ValueError("Invalid local analysis role")
     try:
         with engine.connect() as conn:
@@ -136,6 +137,7 @@ def create_app_from_env():
             from .recording_store import RecordingStore
             options["recording_store"] = RecordingStore(engine)
         if enabled:
+            from .deletion_store import DeletionStore
             from .job_store import JobStore
             from .graph_store import GraphStore
             from .result_store import ResultStore
@@ -143,6 +145,7 @@ def create_app_from_env():
             verify_local_role(engine, API_ROLE)
             options.update(
                 analysis_job_store=JobStore(engine),
+                deletion_store=DeletionStore(engine),
                 analysis_result_store=ResultStore(engine),
                 retrieval_vector_store=RetrievalVectorStore(engine),
                 graph_store=GraphStore(engine),
@@ -165,3 +168,4 @@ def create_app_from_env():
     except Exception:
         engine.dispose()
         raise
+
