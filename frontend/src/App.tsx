@@ -142,9 +142,9 @@ function Recordings({ client, session, workspace, onExpired }: {
     {loading ? <p role="status">Loading recordings…</p> :
       records.length ? <LibraryFilter key={workspace.id + ':' + refresh} workspaceId={workspace.id} records={records} /> :
           !error && <p>No recordings yet.</p>}
-    {!loading && records.length > 0 && <AnalysisPanel key={refresh} client={client} session={session}
+    {!loading && records.length > 0 && <AnalysisPanel key={"analysis:" + refresh} client={client} session={session}
       workspaceId={workspace.id} records={records} onExpired={onExpired} />}
-    {!loading && records.length > 0 && <SearchPanel key={refresh} client={client} session={session}
+    {!loading && records.length > 0 && <SearchPanel key={"search:" + refresh} client={client} session={session}
       workspaceId={workspace.id} records={records} onExpired={onExpired} />}
   </section>;
 }
