@@ -24,6 +24,14 @@ function mockedClient() {
     listRecordings: vi.fn(async (_session: Session, _workspaceId: string, _signal?: AbortSignal): Promise<Recording[]> => []),
     enqueueAnalysis: vi.fn(async (_session: Session, _workspaceId: string, _recordingId: string, _signal?: AbortSignal): Promise<AnalysisJob> => job),
     getAnalysisStatus: vi.fn(async (_session: Session, _workspaceId: string, _recordingId: string, _signal?: AbortSignal): Promise<AnalysisJob> => job),
+    listProjects: vi.fn(async () => []),
+    createProject: vi.fn(async () => ({id:workspace.id,name:'Project'})),
+    listIdeas: vi.fn(async () => []),
+    createIdea: vi.fn(async () => ({id:workspace.id,name:'Idea'})),
+    getVersionGraph: vi.fn(async () => ({versions:[],links:[]})),
+    addVersion: vi.fn(async () => ({version_id:workspace.id,recording_id:recording.id})),
+    linkVersions: vi.fn(async () => {}),
+    compareRecordings: vi.fn(async () => { throw new RequestError('unavailable'); }),
     indexRecording: vi.fn(async (_session: Session, _workspaceId: string, _recordingId: string, _signal?: AbortSignal): Promise<void> => {}),
     searchRecording: vi.fn(async (_session: Session, _workspaceId: string, _recordingId: string, _options: SearchOptions, _signal?: AbortSignal): Promise<SearchResult> => searchResult),
     uploadRecording: vi.fn(async (_session: Session, _workspaceId: string, _file: File, _title: string, _authorized: boolean, _signal?: AbortSignal): Promise<Recording> => recording),
@@ -280,5 +288,23 @@ describe('analysis panel integration', () => {
     fireEvent.click(screen.getByRole('button', {name:'Refresh recordings'}));
     await screen.findByLabelText('Recording to analyze');
     expect(screen.queryByText('Analysis status: Queued')).toBeNull();
+  });
+});
+
+describe('manual graph and numerical comparison integration', () => {
+  it('shows opt-in panels without automatic data requests and clears graph selection on library refresh', async () => {
+    const client = mockedClient();
+    await enterLibrary(client);
+    expect(screen.getByRole('heading', {name:'Manual version history'})).toBeTruthy();
+    expect(screen.getByRole('heading', {name:'Compare two recordings'})).toBeTruthy();
+    expect(client.listProjects).not.toHaveBeenCalled();
+    expect(client.compareRecordings).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', {name:'Load projects'}));
+    await screen.findByLabelText('Graph project');
+    expect(client.listProjects).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', {name:'Refresh recordings'}));
+    await screen.findByRole('button', {name:'Load projects'});
+    expect(screen.queryByLabelText('Graph project')).toBeNull();
+    expect(client.listProjects).toHaveBeenCalledTimes(1);
   });
 });

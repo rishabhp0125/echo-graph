@@ -1,4 +1,9 @@
 // Browser-only network boundary. The backend remains authoritative for access.
+import { parseComparisonResult, type ComparisonResult } from './comparisonContract';
+export type NamedGraphResource = {id: string; name: string};
+export type GraphVersion = {version_id: string; recording_id: string};
+export type GraphLink = {parent_id: string; child_id: string; state: 'manual'};
+export type GraphSnapshot = {versions: GraphVersion[]; links: GraphLink[]};
 export type Workspace = Readonly<{ id: string; name: string }>;
 export type Recording = Readonly<{
   id: string; workspace_id: string; filename: string; title: string;
@@ -153,6 +158,63 @@ function unavailable(): never { throw new RequestError('unavailable'); }
 function exactKeys(row: Record<string, unknown>, keys: readonly string[]): boolean {
   return Object.keys(row).length === keys.length && keys.every(key => Object.hasOwn(row, key));
 }
+function namedGraphResource(value: unknown): NamedGraphResource {
+  if (!record(value) || !exactKeys(value, ['id', 'name']) ||
+      typeof value.id !== 'string' || !uuid.test(value.id) ||
+      typeof value.name !== 'string' || !value.name.trim() || [...value.name].length > 120 ||
+      value.name.includes('\0')) unavailable();
+  return {id: value.id, name: value.name};
+}
+function graphList(value: unknown, cap: number): NamedGraphResource[] {
+  if (!Array.isArray(value) || value.length > cap) unavailable();
+  const rows = value.map(namedGraphResource);
+  if (new Set(rows.map(row => row.id.toLowerCase())).size !== rows.length) unavailable();
+  return rows;
+}
+function graphVersion(value: unknown): GraphVersion {
+  if (!record(value) || !exactKeys(value, ['version_id', 'recording_id']) ||
+      typeof value.version_id !== 'string' || !uuid.test(value.version_id) ||
+      typeof value.recording_id !== 'string' || !uuid.test(value.recording_id)) unavailable();
+  return {version_id: value.version_id, recording_id: value.recording_id};
+}
+function graphSnapshot(value: unknown): GraphSnapshot {
+  if (!record(value) || !exactKeys(value, ['versions', 'links']) ||
+      !Array.isArray(value.versions) || value.versions.length > 256 ||
+      !Array.isArray(value.links) || value.links.length > 1024) unavailable();
+  const versions = value.versions.map(graphVersion);
+  const ids = new Set(versions.map(v => v.version_id));
+  if (ids.size !== versions.length ||
+      new Set(versions.map(v => v.recording_id)).size !== versions.length) unavailable();
+  const children = new Map(versions.map(v => [v.version_id, [] as string[]]));
+  const degree = new Map(versions.map(v => [v.version_id, 0]));
+  const edges = new Set<string>();
+  const links: GraphLink[] = value.links.map(row => {
+    if (!record(row) || !exactKeys(row, ['parent_id','child_id','state']) ||
+        typeof row.parent_id !== 'string' || typeof row.child_id !== 'string' ||
+        !ids.has(row.parent_id) || !ids.has(row.child_id) || row.parent_id === row.child_id ||
+        row.state !== 'manual') unavailable();
+    const k = row.parent_id + ':' + row.child_id;
+    if (edges.has(k)) unavailable();
+    edges.add(k);
+    children.get(row.parent_id)!.push(row.child_id);
+    degree.set(row.child_id, degree.get(row.child_id)! + 1);
+    return {parent_id: row.parent_id, child_id: row.child_id, state: 'manual'};
+  });
+  const queue = versions.filter(v => degree.get(v.version_id) === 0).map(v => v.version_id);
+  for (let i = 0; i < queue.length; i++) {
+    for (const child of children.get(queue[i])!) {
+      degree.set(child, degree.get(child)! - 1);
+      if (degree.get(child) === 0) queue.push(child);
+    }
+  }
+  if (queue.length !== versions.length) unavailable();
+  return {versions,links};
+}
+function graphName(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed || [...trimmed].length > 120 || trimmed.includes('\0')) throw new RequestError('invalid');
+  return trimmed;
+}
 function analysisJob(value: unknown, workspaceId: string, recordingId: string): AnalysisJob {
   if (!record(value) || !exactKeys(value, ['id', 'workspace_id', 'recording_id', 'status',
       'attempts', 'failure_code', 'created_at', 'updated_at']) ||
@@ -253,7 +315,54 @@ export function makeClient(config: Config, send = fetch, now = Date.now) {
         session.expiresAt <= now()) throw new RequestError('unauthorized');
     return 'Bearer ' + session.accessToken;
   }
+  function projectPath(w: string, p?: string, i?: string): string {
+    const path = '/api/workspaces/' + validWorkspaceId(w) + '/projects';
+    return p === undefined ? path : path + '/' + validWorkspaceId(p) + '/ideas' +
+      (i === undefined ? '' : '/' + validWorkspaceId(i));
+  }
+  async function graphRequest(session: Session, path: string, signal?: AbortSignal, body?: object, code = 200): Promise<Response> {
+    const response = await request(config.apiOrigin + path, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: {Authorization: authorization(session), Accept: 'application/json',
+        ...(body === undefined ? {} : {'Content-Type': 'application/json'})},
+      ...(body === undefined ? {} : {body: JSON.stringify(body)}),
+    }, signal, true);
+    if (response.status !== code) unavailable();
+    return response;
+  }
   return {
+    async listProjects(session: Session, workspaceId: string, signal?: AbortSignal) {
+      return graphList(await json(await graphRequest(session, projectPath(workspaceId), signal)),32);
+    },
+    async createProject(session: Session, workspaceId: string, name: string, signal?: AbortSignal) {
+      return namedGraphResource(await json(await graphRequest(session, projectPath(workspaceId), signal,{name:graphName(name)},201)));
+    },
+    async listIdeas(session: Session, workspaceId: string, projectId: string, signal?: AbortSignal) {
+      return graphList(await json(await graphRequest(session,projectPath(workspaceId,projectId),signal)),128);
+    },
+    async createIdea(session: Session, workspaceId: string, projectId: string, name: string, signal?: AbortSignal) {
+      return namedGraphResource(await json(await graphRequest(session,projectPath(workspaceId,projectId),signal,{name:graphName(name)},201)));
+    },
+    async getVersionGraph(session: Session, workspaceId: string, projectId: string, ideaId: string, signal?: AbortSignal) {
+      return graphSnapshot(await json(await graphRequest(session,projectPath(workspaceId,projectId,ideaId)+'/versions',signal)));
+    },
+    async addVersion(session: Session, workspaceId: string, projectId: string, ideaId: string, recordingId: string, signal?: AbortSignal) {
+      const version = graphVersion(await json(await graphRequest(session,projectPath(workspaceId,projectId,ideaId)+'/versions',signal,{recording_id:validWorkspaceId(recordingId)},201)));
+      if (version.recording_id !== recordingId) unavailable();
+      return version;
+    },
+    async linkVersions(session: Session, workspaceId: string, projectId: string, ideaId: string, parentId: string, childId: string, signal?: AbortSignal): Promise<void> {
+      if (parentId.toLowerCase() === childId.toLowerCase()) throw new RequestError('invalid');
+      await graphRequest(session,projectPath(workspaceId,projectId,ideaId)+'/links',signal,
+        {parent_id:validWorkspaceId(parentId),child_id:validWorkspaceId(childId)},204);
+    },
+    async compareRecordings(session: Session, workspaceId: string, sourceId: string, candidateId: string, signal?: AbortSignal): Promise<ComparisonResult> {
+      if (sourceId.toLowerCase() === candidateId.toLowerCase()) throw new RequestError('invalid');
+      const path = '/api/workspaces/' + validWorkspaceId(workspaceId) + '/recordings/' +
+        validWorkspaceId(sourceId) + '/compare/' + validWorkspaceId(candidateId);
+      const response = await graphRequest(session,path,signal);
+      try { return parseComparisonResult(await json(response)); } catch { unavailable(); }
+    },
     async signIn(email: string, password: string, signal?: AbortSignal): Promise<Session> {
       if (!email.trim() || !password || email.length > 254 || password.length > 4096) {
         throw new RequestError('invalid');

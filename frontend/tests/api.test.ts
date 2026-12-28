@@ -245,3 +245,60 @@ describe('analysis lifecycle requests', () => {
     expect(send).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('private graph HTTP boundary', () => {
+  const project='20000000-1000-4000-8000-100000000001';
+  const idea='20000000-1000-4000-8000-100000000002';
+  const a='20000000-1000-4000-8000-100000000003';
+  const b='20000000-1000-4000-8000-100000000004';
+  const ra='20000000-1000-4000-8000-100000000005';
+  const rb='20000000-1000-4000-8000-100000000006';
+  const snapshot={versions:[{version_id:a,recording_id:ra},{version_id:b,recording_id:rb}],
+    links:[{parent_id:a,child_id:b,state:'manual'}]};
+  it('uses scoped authenticated paths and explicit mutation fields', async () => {
+    const send=mockSend({id:project,name:'Test project'},201);
+    expect(await makeClient(config,send,now).createProject(session,workspace.id,' Test project ')).toEqual({id:project,name:'Test project'});
+    expect(send.mock.calls[0]).toEqual([`http://localhost:8000/api/workspaces/${workspace.id}/projects`,
+      expect.objectContaining({method:'POST',body:JSON.stringify({name:'Test project'}),
+        headers:expect.objectContaining({Authorization:'Bearer '+session.accessToken}),cache:'no-store',redirect:'error'})]);
+    const get=mockSend(snapshot);
+    expect(await makeClient(config,get,now).getVersionGraph(session,workspace.id,project,idea)).toEqual(snapshot);
+    expect(get.mock.calls[0][0]).toBe(`http://localhost:8000/api/workspaces/${workspace.id}/projects/${project}/ideas/${idea}/versions`);
+    const link=vi.fn(async()=>new Response(null,{status:204}));
+    await makeClient(config,link,now).linkVersions(session,workspace.id,project,idea,a,b);
+    expect(link).toHaveBeenCalledWith(expect.stringMatching(/\/links$/),expect.objectContaining({body:JSON.stringify({parent_id:a,child_id:b})}));
+  });
+  it('rejects dangling, cyclic, duplicate, nonmanual or extra graph fields', async () => {
+    for (const bad of [
+      {...snapshot,links:[{parent_id:a,child_id:idea,state:'manual'}]},
+      {...snapshot,links:[...snapshot.links,{parent_id:b,child_id:a,state:'manual'}]},
+      {...snapshot,links:[...snapshot.links,...snapshot.links]},
+      {...snapshot,links:[{parent_id:a,child_id:b,state:'suggested'}]},
+      {...snapshot,internal:'unexpected'},
+      {...snapshot,versions:[snapshot.versions[0],snapshot.versions[0]]},
+    ]) await expect(makeClient(config,mockSend(bad),now).getVersionGraph(session,workspace.id,project,idea)).rejects.toMatchObject({code:'unavailable'});
+  });
+  it('rejects invalid graph scope or missing access without exposing provider error', async () => {
+    const send=mockSend({detail:'private error'},404);
+    const client=makeClient(config,send,now);
+    await expect(client.getVersionGraph(session,workspace.id,'../bad',idea)).rejects.toMatchObject({code:'invalid'});
+    await expect(client.linkVersions(session,workspace.id,project,idea,a,a)).rejects.toMatchObject({code:'invalid'});
+    await expect(client.listProjects(session,workspace.id)).rejects.toMatchObject({code:'forbidden'});
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+  it('rejects cross-recording add response and duplicate named resources', async () => {
+    await expect(makeClient(config,mockSend({version_id:a,recording_id:rb},201),now)
+      .addVersion(session,workspace.id,project,idea,ra)).rejects.toMatchObject({code:'unavailable'});
+    await expect(makeClient(config,mockSend([{id:project,name:'A'},{id:project,name:'B'}]),now)
+      .listProjects(session,workspace.id)).rejects.toMatchObject({code:'unavailable'});
+  });
+  it('comparison uses exact scoped GET and rejects malformed responses or identical source', async () => {
+    const send=mockSend({unexpected:'private'});
+    const client=makeClient(config,send,now);
+    await expect(client.compareRecordings(session,workspace.id,ra,ra)).rejects.toMatchObject({code:'invalid'});
+    await expect(client.compareRecordings(session,workspace.id,ra,rb)).rejects.toMatchObject({code:'unavailable'});
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]).toEqual([`http://localhost:8000/api/workspaces/${workspace.id}/recordings/${ra}/compare/${rb}`,
+      expect.objectContaining({method:'GET',cache:'no-store',headers:expect.objectContaining({Authorization:'Bearer '+session.accessToken})})]);
+  });
+});

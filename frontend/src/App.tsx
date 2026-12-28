@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { RequestError } from './api';
 import SearchPanel from './SearchPanel';
+import GraphPanel from './GraphPanel';
+import ComparisonPanel from './ComparisonPanel';
 import AnalysisPanel from './AnalysisPanel';
 import LibraryFilter from './LibraryFilter';
 import type { Client, Session, Workspace, Recording } from './api';
@@ -145,6 +147,10 @@ function Recordings({ client, session, workspace, onExpired }: {
     {!loading && records.length > 0 && <AnalysisPanel key={"analysis:" + refresh} client={client} session={session}
       workspaceId={workspace.id} records={records} onExpired={onExpired} />}
     {!loading && records.length > 0 && <SearchPanel key={"search:" + refresh} client={client} session={session}
+      workspaceId={workspace.id} records={records} onExpired={onExpired} />}
+    {!loading && !error && <GraphPanel key={"graph:" + refresh} client={client} session={session}
+      workspaceId={workspace.id} records={records} onExpired={onExpired} />}
+    {!loading && records.length > 1 && <ComparisonPanel key={"comparison:" + refresh} client={client} session={session}
       workspaceId={workspace.id} records={records} onExpired={onExpired} />}
   </section>;
 }
