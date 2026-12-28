@@ -195,8 +195,11 @@ def create_app(
     analysis_result_store=None,
     retrieval_vector_store=None,
     graph_store=None,
+    deletion_store=None,
 ) -> FastAPI:
     """Create an app with trusted persistence and identity dependencies."""
+    if deletion_store is not None and (recording_store is None or recording_storage is None):
+        raise ValueError("Deletion requires recording dependencies")
     app = FastAPI(title="EchoGraph API", debug=False)
     bearer = HTTPBearer(auto_error=False)
     budget = auth_budget if auth_budget is not None else RequestBudget(60, 2)
@@ -214,7 +217,7 @@ def create_app(
             raise ValueError("Invalid frontend origin")
         app.add_middleware(
             CORSMiddleware, allow_origins=[frontend_origin],
-            allow_methods=["GET", "POST"], allow_headers=["Authorization", "Content-Type", "X-Recording-Filename", "X-Recording-Title", "X-Recording-Authorized"],
+            allow_methods=["GET", "POST"] + (["DELETE"] if deletion_store is not None else []), allow_headers=["Authorization", "Content-Type", "X-Recording-Filename", "X-Recording-Title", "X-Recording-Authorized"],
             allow_credentials=False,
         )
 
@@ -298,6 +301,9 @@ def create_app(
     if recording_store is not None:
         from .recording_api import register_recordings
         register_recordings(app, recording_store, recording_storage, principal)
+    if deletion_store is not None:
+        from .deletion_api import register_deletion_requests
+        register_deletion_requests(app, deletion_store, principal)
     if analysis_job_store is not None:
         if recording_store is None:
             raise ValueError("Analysis jobs require recording dependencies")
@@ -314,3 +320,4 @@ def create_app(
         from .graph_api import register_graph
         register_graph(app, graph_store, principal)
     return app
+
