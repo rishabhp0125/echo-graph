@@ -177,3 +177,30 @@ class ResultStore:
                 SELECT * FROM echograph.read_analysis_result(:principal, :workspace, :recording)
             """), dict(principal=principal_id, workspace=workspace_id, recording=recording_id)).mappings().one_or_none()
             return dict(row) if row else None
+
+    def get_pair(self, principal_id: UUID, workspace_id: UUID, source_id: UUID,
+                 candidate_id: UUID) -> tuple[dict, dict] | None:
+        """Both authorized rows from one read-only consistent DB snapshot.
+
+        No raw table privileges or unscoped reads. A vanished or inaccessible
+        row suppresses the entire pair. Call again before publishing derived
+        evidence; never cache this authorization snapshot.
+        """
+        if not all(isinstance(v, UUID) for v in
+                   (principal_id, workspace_id, source_id, candidate_id)) or source_id == candidate_id:
+            raise ValueError("Invalid analysis pair scope")
+        with self._engine.connect() as conn:
+            conn = conn.execution_options(isolation_level="REPEATABLE READ")
+            with conn.begin():
+                conn.execute(text("SET TRANSACTION READ ONLY"))
+                conn.execute(text("SET LOCAL statement_timeout = '5s'"))
+                rows = []
+                for recording in (source_id, candidate_id):
+                    row = conn.execute(text("""
+                        SELECT * FROM echograph.read_analysis_result(:principal, :workspace, :recording)
+                    """), dict(principal=principal_id, workspace=workspace_id,
+                               recording=recording)).mappings().one_or_none()
+                    if row is None:
+                        return None
+                    rows.append(dict(row))
+                return rows[0], rows[1]
