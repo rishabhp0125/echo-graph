@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import App from '../src/App';
 import { RequestError } from '../src/api';
-import type { Client, Session, Workspace, Recording } from '../src/api';
+import type { Client, Session, Workspace, Recording, SearchOptions, SearchResult } from '../src/api';
 
 const workspace = { id: 'd2719daf-bc2f-49cf-b40c-bd2d4fef7504', name: 'Private workspace' };
 const recording: Recording = {
@@ -20,6 +20,8 @@ function mockedClient() {
     listWorkspaces: vi.fn(async (): Promise<Workspace[]> => [workspace]),
     createWorkspace: vi.fn(async () => ({ id: workspace.id, name: 'New workspace' })),
     listRecordings: vi.fn(async (_session: Session, _workspaceId: string, _signal?: AbortSignal): Promise<Recording[]> => []),
+    indexRecording: vi.fn(async (_session: Session, _workspaceId: string, _recordingId: string, _signal?: AbortSignal): Promise<void> => {}),
+    searchRecording: vi.fn(async (_session: Session, _workspaceId: string, _recordingId: string, _options: SearchOptions, _signal?: AbortSignal): Promise<SearchResult> => searchResult),
     uploadRecording: vi.fn(async (_session: Session, _workspaceId: string, _file: File, _title: string, _authorized: boolean, _signal?: AbortSignal): Promise<Recording> => recording),
   } satisfies Client;
 }
@@ -182,5 +184,81 @@ describe('private recording library', () => {
     expect(await screen.findByRole('alert')).toBeTruthy();
     expect(screen.getByRole('heading', { name: 'Your workspaces' })).toBeTruthy();
     expect(screen.queryByText(recording.title)).toBeNull();
+  });
+});
+
+const candidate: Recording = {...recording, id: '2d229f11-ff05-4444-95b5-9ff6453db123', title: 'Candidate', filename: 'candidate.wav'};
+const searchResult: SearchResult = {
+  status: 'ranked', component: 'acoustic', transposition_invariant: false, source_span_seconds: [0, .5],
+  matches: [{recording_id: candidate.id, analysis_span_seconds: [0, .5], selected_distance: .25,
+    evidence: {version:'acoustic-pitch-class-v1', acoustic_distance:.25, pitch_class_distance:null, candidate_rotation:null}}],
+  limitations: ['whole_analyzed_recording_not_matched_passage', 'indexed_candidates_only',
+    'acoustic_statistics_and_optional_unordered_pitch_classes', 'distances_not_calibrated_match_confidence'],
+};
+async function enterLibrary(client: ReturnType<typeof mockedClient>) {
+  client.listRecordings.mockResolvedValue([recording, candidate]);
+  render(<App client={client} />);
+  await signIn();
+  fireEvent.click(await screen.findByRole('button', {name:workspace.name}));
+  await screen.findByLabelText('Source recording');
+  expect(client.searchRecording).not.toHaveBeenCalled();
+  expect(client.indexRecording).not.toHaveBeenCalled();
+  fireEvent.change(screen.getByLabelText('Source recording'), {target:{value:recording.id}});
+}
+describe('private whole-recording retrieval', () => {
+  it('explicitly indexes or searches a selected private recording and displays measured evidence', async () => {
+    const client = mockedClient();
+    await enterLibrary(client);
+    expect(screen.getByText(/Requires an analysis-enabled environment/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', {name:'Index selected recording'}));
+    expect(await screen.findByText('Index updated for selected recording.')).toBeTruthy();
+    expect(client.indexRecording).toHaveBeenCalledWith(expect.anything(),workspace.id,recording.id,expect.any(AbortSignal));
+    expect(client.searchRecording).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', {name:'Search similar recordings'}));
+    expect(await screen.findByText('Selected distance: 0.250')).toBeTruthy();
+    expect(screen.getByText('Analysis span: 0.00–0.50 s')).toBeTruthy();
+    expect(screen.getByText(/it is not match confidence/)).toBeTruthy();
+    expect(client.searchRecording).toHaveBeenCalledWith(expect.anything(),workspace.id,recording.id,
+      {component:'acoustic',limit:5,transposition_invariant:false},expect.any(AbortSignal));
+  });
+  it('rejects candidates outside the current private library without displaying identifiers', async () => {
+    const client = mockedClient();
+    const unknown = '9d229f11-ff05-4444-95b5-9ff6453db123';
+    client.searchRecording.mockResolvedValueOnce({...searchResult,
+      matches:[{...searchResult.matches[0],recording_id:unknown}]});
+    await enterLibrary(client);
+    fireEvent.click(screen.getByRole('button', {name:'Search similar recordings'}));
+    expect(await screen.findByText(/Search results do not match the current library/)).toBeTruthy();
+    expect(screen.queryByText(unknown)).toBeNull();
+    expect(screen.queryByText('Selected distance: 0.250')).toBeNull();
+  });
+  it('aborts search on library refresh, resets source and discards late results', async () => {
+    const client = mockedClient();
+    let resolve!: (value: SearchResult) => void;
+    client.searchRecording.mockImplementationOnce(() => new Promise(r => {resolve=r;}));
+    await enterLibrary(client);
+    fireEvent.click(screen.getByRole('button', {name:'Search similar recordings'}));
+    await waitFor(() => expect(client.searchRecording).toHaveBeenCalled());
+    const signal = client.searchRecording.mock.calls[0][4]!;
+    fireEvent.click(screen.getByRole('button',{name:'Refresh recordings'}));
+    await waitFor(() => expect(signal.aborted).toBe(true));
+    await screen.findByLabelText('Source recording');
+    resolve(searchResult);
+    expect((screen.getByLabelText('Source recording') as HTMLSelectElement).value).toBe('');
+    expect(screen.queryByText('Selected distance: 0.250')).toBeNull();
+  });
+  it('aborts pending search on logout and discards late results', async () => {
+    const client = mockedClient();
+    let resolve!: (value: SearchResult) => void;
+    client.searchRecording.mockImplementationOnce(() => new Promise(r => {resolve=r;}));
+    await enterLibrary(client);
+    fireEvent.click(screen.getByRole('button', {name:'Search similar recordings'}));
+    await waitFor(() => expect(client.searchRecording).toHaveBeenCalled());
+    const signal = client.searchRecording.mock.calls[0][4]!;
+    fireEvent.click(screen.getByRole('button',{name:'Sign out'}));
+    await screen.findByRole('heading',{name:'Sign in'});
+    expect(signal.aborted).toBe(true);
+    resolve(searchResult);
+    expect(screen.queryByText('Selected distance: 0.250')).toBeNull();
   });
 });

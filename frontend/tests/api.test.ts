@@ -158,3 +158,55 @@ describe('workspace recording requests', () => {
     }
   });
 });
+
+describe('private whole-recording retrieval', () => {
+  const source = '24bbc127-9798-43fd-8469-90aa513ecaed';
+  const candidate = '2d229f11-ff05-4444-95b5-9ff6453db123';
+  const options = {component: 'acoustic' as const, limit: 5, transposition_invariant: false};
+  const result = {status: 'ranked', component: 'acoustic', transposition_invariant: false,
+    source_span_seconds: [0, .5], matches: [{recording_id: candidate, analysis_span_seconds: [0, .5],
+      selected_distance: .25, evidence: {version: 'acoustic-pitch-class-v1', acoustic_distance: .25,
+        pitch_class_distance: null, candidate_rotation: null}}],
+    limitations: ['whole_analyzed_recording_not_matched_passage', 'indexed_candidates_only',
+      'acoustic_statistics_and_optional_unordered_pitch_classes', 'distances_not_calibrated_match_confidence']};
+  const base = 'http://localhost:8000/api/workspaces/' + workspace.id + '/recordings/' + source;
+  it('uses authenticated no-store requests with empty index body and bounded search query', async () => {
+    const send = mockSend(result);
+    const client = makeClient(config, send, now);
+    expect(await client.searchRecording(session, workspace.id, source, options)).toEqual(result);
+    expect(send.mock.calls[0]).toEqual([base + '/similar?component=acoustic&limit=5&transposition_invariant=false',
+      expect.objectContaining({method: 'GET', cache: 'no-store', credentials: 'omit', redirect: 'error',
+        headers: {Authorization: 'Bearer ' + session.accessToken, Accept: 'application/json'}})]);
+    const index = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) => new Response(null, {status: 204}));
+    await makeClient(config, index, now).indexRecording(session, workspace.id, source);
+    expect(index.mock.calls[0]).toEqual([base + '/retrieval-index', expect.objectContaining({method: 'POST',
+      cache: 'no-store', headers: {Authorization: 'Bearer ' + session.accessToken}})]);
+    expect(index.mock.calls[0][1]?.body).toBeUndefined();
+  });
+  it('rejects malformed result envelopes and unsafe match data', async () => {
+    const match = result.matches[0];
+    for (const body of [
+      {...result, component: 'pitch_class'}, {...result, raw_audio: 'private'},
+      {...result, source_span_seconds: [1, 2]}, {...result, matches: [match, match]},
+      {...result, matches: [{...match, recording_id: source}]},
+      {...result, matches: [{...match, selected_distance: -1}]},
+      {...result, matches: [{...match, selected_distance: .8}]},
+      {...result, matches: [{...match, evidence: {...match.evidence, secret: 'private'}}]},
+      {...result, matches: [{...match, evidence: {...match.evidence, candidate_rotation: 1}}]},
+    ]) {
+      await expect(makeClient(config, mockSend(body), now).searchRecording(session, workspace.id, source, options))
+        .rejects.toMatchObject({code: 'unavailable'});
+    }
+  });
+  it('rejects invalid ids/options and expired sessions before any network request; maps 404 safely', async () => {
+    const send = mockSend(result);
+    const client = makeClient(config, send, now);
+    await expect(client.searchRecording(session, workspace.id, '../private', options)).rejects.toMatchObject({code: 'invalid'});
+    await expect(client.searchRecording(session, workspace.id, source, {...options, limit: 11})).rejects.toMatchObject({code: 'invalid'});
+    await expect(client.searchRecording(session, workspace.id, source, {...options, transposition_invariant: true})).rejects.toMatchObject({code: 'invalid'});
+    await expect(client.indexRecording({...session, expiresAt: 0}, workspace.id, source)).rejects.toMatchObject({code: 'unauthorized'});
+    expect(send).not.toHaveBeenCalled();
+    await expect(makeClient(config, mockSend({detail:'private'}, 404), now).searchRecording(session, workspace.id, source, options))
+      .rejects.toMatchObject({code: 'forbidden'});
+  });
+});
