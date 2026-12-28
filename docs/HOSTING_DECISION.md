@@ -1,0 +1,29 @@
+# Free hosting decision checkpoint — December 27, 2026 (Eastern)
+
+Status: **conditional design decision, not deployment authorization or proof of release.** The owner approved existing Render and Supabase accounts for the two projects on December 24 under a combined $0 hard limit. This document does not allocate quota on behalf of ChronicleGate or change the product requirements.
+
+## Candidate profile selected
+
+- EchoGraph: one Render Free web service for the bounded Python API/processing path, plus a Render static site for the React frontend if shared allowances permit. Preserve the full separate local architecture. The static site avoids a separate always-running frontend process. Cloudflare Pages remains the alternative if free account access and limits are independently verified; no account enrollment is required now.
+- Existing EchoGraph Supabase Free project for PostgreSQL 17, pgvector, authentication, and private object storage. No separate database or additional project. Enable extensions and configure schema only after secure least-privilege deployment migration review; no hosted changes were made at this checkpoint.
+- No paid background worker, persistent disk, paid database, cache, trial or upgrade. Durable job/status and storage deletion need to survive ephemeral Render files and cold starts. Existing local private storage is not safe as a durable hosted adapter. Do not enable an unattended production worker without bounded, recoverable processing and retention tests.
+
+## Evidence observed on December 27
+
+- Connected read-only Supabase account: own project returned ACTIVE_HEALTHY; its organization returned plan Free. No schema, storage bucket, login, or user provisioning. Two isolated projects had been created on December 24; no additional project or branch.
+- Connected read-only Render workspace inventory returned the owner-authorized workspace and an empty service list. The connector does not expose current billing/card status, actual monthly included usage or spend cap. December 24 owner/dashboard observation of no card, Hobby plan and zero usage is historical, not a fresh verification. Deployment is therefore **blocked on fresh billing and aggregate quota evidence**, not product development.
+- Current [Render Free documentation](https://render.com/docs/free): free web services share 750 active instance hours per workspace each calendar month, suspend when exhausted, spin down after 15 minutes idle, and lose local changes on restart or spin-down. Static sites and web services consume workspace bandwidth/build allowances. Without a payment method, excess bandwidth suspends services and exhausted pipeline minutes prevent additional builds instead of charging. Excessive service-initiated traffic can also suspend free web services. Cold start and external database/object traffic must be tested honestly.
+- Current [Supabase pricing](https://supabase.com/pricing) and [storage egress documentation](https://supabase.com/docs/guides/storage/serving/bandwidth): Free includes two active projects, 500 MB database per project, 1 GB file storage advertised, and organization-wide 5 GB uncached plus 5 GB cached egress; inactivity can pause projects. Do not treat cached and uncached bandwidth as interchangeable, or assume each project has its own bandwidth allocation. Verify storage/egress metering and live usage before enabling traffic.
+
+## Deployment gate and operating envelope
+
+Two continuously running free web services would require more than the shared 750 hours in a month. Do not claim continuous availability, artificially keep them awake, or provision another instance. The portfolio preview is demand-driven, not a production SLA. Coordinate actual remaining hours, bandwidth, pipeline minutes and storage across the two projects before launch; use smaller bounded workloads, explicit request/resource limits and monitoring, not paid upgrades. Existing recording caps are logical limits, not a guarantee of provider egress or disk quota. The public anonymous demo needs separate temporary query limits, authorization and deletion tests. Stop on uncertain quota or charge risk.
+
+Before creating a public service:
+1. Read the Render billing page directly with authorized access: verify Hobby/free, no payment method or billable commitment, current usage and no pending charges; verify current combined quota headroom for both projects. If the connector cannot retrieve that evidence, the owner must confirm it directly in the dashboard or provide authorized access. Recheck at deployment.
+2. Verify own Supabase organization remains Free, own project health, available storage/database/egress limits and actual usage. Pause rather than upgrade if headroom cannot be verified.
+3. Verify restricted separate DB login and server-only object credentials through secure secret input, private bucket and access controls, migration/rollback plan, verified TLS, authenticated frontend origin, bounded worker lifecycle and safe erasure. Never send secret values in chat, public Git, logs, or frontend.
+4. Pass core end-to-end, privacy, deletion, quota and security acceptance tests. Use real permission-cleared recordings with documented rights for the public demo and held-out evaluation; no fabricated benchmark or unlicensed audio. Test cold starts, actual health and flows after conditional deployment.
+5. Select Free only, verify actual plan and zero-charge posture, and assess combined resource usage after launch. Stop or suspend the affected service rather than incur charges.
+
+The January 3 candidate and January 5 public URL stretch targets remain at risk; January 13 internal and January 22 final release targets remain ambitious. No URL, infrastructure mutation, full acceptance pass or cost commitment is claimed here. See [acceptance](ACCEPTANCE.md), [architecture](ARCHITECTURE.md) and [roadmap](ROADMAP.md).
