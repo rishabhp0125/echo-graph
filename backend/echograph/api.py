@@ -308,6 +308,8 @@ def create_app(
     if analysis_result_store is not None:
         from .search_api import register_recording_search
         register_recording_search(app, analysis_result_store, retrieval_vector_store, principal)
+        from .comparison_api import register_comparison
+        register_comparison(app, analysis_result_store, principal)
     if graph_store is not None:
         from .graph_api import register_graph
         register_graph(app, graph_store, principal)
