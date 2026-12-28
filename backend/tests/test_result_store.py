@@ -135,6 +135,34 @@ class ResultPersistenceTests(unittest.TestCase):
                          {"w": workspace, "p": viewer})
         self.assertIsNone(self.results.get_result(viewer, workspace, recording))
 
+    def test_pair_snapshot_requires_both_current_scoped_results(self):
+        owner, workspace, first, _, validation = self.fixture()
+        second = RecordingStore(self.admin).create_recording(
+            owner, workspace, UploadMetadata("second.wav", "audio/wav", "Second", True),
+            replace(validation, sha256_hex=sha256(uuid4().bytes).hexdigest()), uuid4())["id"]
+        outsider, other, foreign, _, _ = self.fixture()
+        viewer = self.member(workspace, "viewer")
+        for principal, wid, rid in ((owner, workspace, first), (owner, workspace, second),
+                                    (outsider, other, foreign)):
+            self.jobs.enqueue(principal, wid, rid)
+            lease = self.worker.claim_next()
+            self.assertEqual(lease.recording_id, rid)
+            self.assertTrue(self.worker_results.complete(lease, *evidence()))
+        pair = self.results.get_pair(viewer, workspace, first, second)
+        self.assertEqual(pair, (self.results.get_result(viewer, workspace, first),
+                                self.results.get_result(viewer, workspace, second)))
+        self.assertIsNone(self.results.get_pair(viewer, workspace, first, foreign))
+        self.assertIsNone(self.results.get_pair(outsider, workspace, first, second))
+        with self.assertRaises(ValueError):
+            self.results.get_pair(viewer, workspace, first, first)
+        with self.admin.begin() as conn:
+            conn.execute(text("UPDATE echograph.workspace_memberships SET active=false WHERE workspace_id=:w AND user_id=:p"),
+                         {"w": workspace, "p": viewer})
+        self.assertIsNone(self.results.get_pair(viewer, workspace, first, second))
+        with self.admin.begin() as conn:
+            conn.execute(text("DELETE FROM echograph.recordings WHERE id=:id"), {"id": second})
+        self.assertIsNone(self.results.get_pair(owner, workspace, first, second))
+
     def test_requester_revocation_and_expired_lease_block_publication(self):
         owner, workspace, recording, _, _ = self.fixture()
         contributor = self.member(workspace, "contributor")
