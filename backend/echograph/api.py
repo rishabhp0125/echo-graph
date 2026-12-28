@@ -192,6 +192,8 @@ def create_app(
     recording_store=None,
     recording_storage=None,
     analysis_job_store=None,
+    analysis_result_store=None,
+    retrieval_vector_store=None,
 ) -> FastAPI:
     """Create an app with trusted persistence and identity dependencies."""
     app = FastAPI(title="EchoGraph API", debug=False)
@@ -297,4 +299,9 @@ def create_app(
             raise ValueError("Analysis jobs require recording dependencies")
         from .job_api import register_analysis_jobs
         register_analysis_jobs(app, analysis_job_store, principal)
+    if (analysis_result_store is None) != (retrieval_vector_store is None):
+        raise ValueError("Both retrieval dependencies are required")
+    if analysis_result_store is not None:
+        from .search_api import register_recording_search
+        register_recording_search(app, analysis_result_store, retrieval_vector_store, principal)
     return app
