@@ -29,6 +29,14 @@ class PassageSearchTests(unittest.TestCase):
         self.descriptor = self.hydrate.start()
         self.addCleanup(self.hydrate.stop)
         self.descriptor.return_value = SimpleNamespace(acoustic_vector=(1,), pitch_vector=(1,))
+        self.pitch_check = patch("echograph.passage_search.has_sufficient_pitch_observations")
+        self.valid_pitch = self.pitch_check.start()
+        self.addCleanup(self.pitch_check.stop)
+        self.valid_pitch.return_value = True
+        self.pitch_parse = patch("echograph.passage_search._pitch")
+        self.pitch_parse.start()
+        self.addCleanup(self.pitch_parse.stop)
+        self.source["payload"]["pitch"] = {}
         self.align = patch("echograph.passage_search.align_authorized_results")
         self.evidence = self.align.start()
         self.addCleanup(self.align.stop)
@@ -87,6 +95,7 @@ class PassageSearchTests(unittest.TestCase):
 
     def test_missing_pitch_short_circuits(self):
         self.descriptor.return_value.pitch_vector = None
+        self.valid_pitch.return_value = False
         self.assertEqual(self.search().status, "insufficient_query_evidence")
         self.vectors.search.assert_not_called()
 

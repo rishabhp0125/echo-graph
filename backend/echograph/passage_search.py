@@ -9,8 +9,8 @@ from uuid import UUID
 from .comparison_service import _pair_jobs
 from .recording_search import MAX_SEARCH_CANDIDATES, _read
 from .retrieval_features import DescriptorError
-from .retrieval_index_contract import descriptor_from_result
-from .temporal_alignment import AlignmentResult, align_authorized_results
+from .retrieval_index_contract import _pitch, descriptor_from_result
+from .temporal_alignment import AlignmentResult, align_authorized_results, has_sufficient_pitch_observations
 
 
 @dataclass(frozen=True, repr=False)
@@ -49,7 +49,7 @@ def search_passages(results, vectors, principal_id, workspace_id, recording_id,
     if source is None:
         return PassageSearchResult("source_unavailable")
     query = descriptor_from_result(source["payload"])
-    if query.acoustic_vector is None or query.pitch_vector is None:
+    if query.acoustic_vector is None or not has_sufficient_pitch_observations(_pitch(source["payload"]["pitch"])):
         return PassageSearchResult("insufficient_query_evidence")
     rows = vectors.search(
         principal_id, workspace_id, query, component="acoustic",
