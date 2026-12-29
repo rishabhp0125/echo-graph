@@ -74,3 +74,43 @@ button:focus-visible, input:focus-visible { outline: 3px solid var(--accent); ou
 .recording-list { display: grid; gap: 10px; padding: 0; list-style: none; }
 .recording-list li { display: grid; gap: 4px; padding: 14px; border: 1px solid var(--line); border-radius: 8px; overflow-wrap: anywhere; }
 .recording-list li span { color: var(--muted); font-size: 14px; }
+
+.version-graph { margin-block: 20px; }
+.version-graph h4 { margin-block: 0 6px; }
+.version-graph p { margin-block: 0 12px; }
+.version-graph-viewport {
+  max-block-size: 28rem;
+  max-inline-size: 100%;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.version-graph-viewport:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+.version-graph-canvas { position: relative; }
+.version-graph-card {
+  position: absolute;
+  display: grid;
+  align-content: center;
+  gap: 3px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  font-size: .875rem;
+}
+.version-graph-card > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.version-graph-card span { color: var(--muted); }
+.version-graph-card .version-graph-node-number { color: var(--accent); font-weight: 700; }
+.version-graph-line, .version-graph-arrow { position: absolute; }
+.version-graph-line { background: var(--accent); }
+.version-graph-arrow {
+  transform: translateY(-50%);
+  border-block: 4px solid transparent;
+  border-inline-start: 7px solid var(--accent);
+}
+.version-graph-link-list { overflow-wrap: anywhere; }
+@media (forced-colors: active) {
+  .version-graph-line, .version-graph-arrow { forced-color-adjust: none; }
+  .version-graph-line { background: CanvasText; }
+  .version-graph-arrow { border-inline-start-color: CanvasText; }
+}
