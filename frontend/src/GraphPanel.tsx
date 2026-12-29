@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { RequestError } from './api';
 import type { GraphVersion, Recording, Session } from './api';
+import AnnotationPanel from './AnnotationPanel';
+import type { AnnotationClient } from './AnnotationPanel';
 import VersionGraph, {versionColumns} from './VersionGraph';
 import type {VersionSnapshot} from './VersionGraph';
 
 type Named = {id: string; name: string};
-type GraphClient = {
+type GraphClient = AnnotationClient & {
   listProjects(session: Session, workspace: string, signal?: AbortSignal): Promise<readonly Named[]>;
   createProject(session: Session, workspace: string, name: string, signal?: AbortSignal): Promise<Named>;
   listIdeas(session: Session, workspace: string, project: string, signal?: AbortSignal): Promise<readonly Named[]>;
@@ -32,11 +34,12 @@ function ScopedGraph({client, session, workspaceId, records, onExpired}: Props) 
   const [recordingId, setRecordingId] = useState('');
   const [parent, setParent] = useState('');
   const [child, setChild] = useState('');
+  const [annotationSelection, setAnnotationSelection] = useState<{id: string; library: readonly Recording[]} | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const active = useRef<AbortController | null>(null);
   const current = records.filter(item => item.workspace_id === workspaceId);
-  const clearGraph = () => {setSnapshot(null); setRecordingId(''); setParent(''); setChild('');};
+  const clearGraph = () => {setSnapshot(null); setRecordingId(''); setParent(''); setChild(''); setAnnotationSelection(null);};
   const clearIdea = () => {setIdea(''); clearGraph();};
   const clearProject = () => {setProject(''); setIdeas(null); setIdeaName(''); clearIdea();};
   const clearAll = () => {setProjects(null); setProjectName(''); clearProject();};
@@ -116,6 +119,8 @@ function ScopedGraph({client, session, workspaceId, records, onExpired}: Props) 
   const validGraph = columns && !unavailableRecordings ? snapshot : null;
   const linkedRecordings = new Map(validGraph?.versions.map(node => [node.version_id, recordsById.get(node.recording_id)!]));
   const nodes = [...linkedRecordings.keys()].sort();
+  const annotationVersion = annotationSelection?.library === records ? annotationSelection.id : '';
+  const annotationRecording = linkedRecordings.get(annotationVersion);
   const nodeTexts = new Map(nodes.map((id, index) => {
     const {title, filename} = linkedRecordings.get(id)!;
     return [id, {number: index + 1, title, filename}];
@@ -180,6 +185,17 @@ function ScopedGraph({client, session, workspaceId, records, onExpired}: Props) 
           <option key={id} value={id}>{labelFor(id)}</option>)}
       </select></label>
       <button type="button" disabled={busy || !canLink} onClick={() => selectIdea(idea, {parent, child})}>Create manual link</button>
+      {nodes.length > 0 && <section aria-labelledby="version-annotations-heading">
+        <h4 id="version-annotations-heading">Time-aligned notes and milestones</h4>
+        <label>Version for annotations<select value={annotationVersion} disabled={busy}
+          onChange={event => setAnnotationSelection({id: event.target.value, library: records})}>
+          <option value="">Choose a version</option>
+          {nodes.map(id => <option key={id} value={id}>{labelFor(id)}</option>)}
+        </select></label>
+        {annotationRecording && <AnnotationPanel key={annotationVersion} client={client} session={session}
+          workspaceId={workspaceId} projectId={project} ideaId={idea} versionId={annotationVersion}
+          maxMs={Math.floor(annotationRecording.duration_seconds * 1000)} onExpired={onExpired} />}
+      </section>}
     </>}
     {busy && <p role="status">Graph request in progress…</p>}
     {error && <p role="alert" className="error">{error}</p>}

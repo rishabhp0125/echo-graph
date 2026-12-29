@@ -29,6 +29,8 @@ function clientMock() {
     getVersionGraph: vi.fn(async (_s: Session, _w: string, _p: string, _i: string, _signal?: AbortSignal): Promise<Snapshot> => ({versions: [a],links: []})),
     addVersion: vi.fn(async (_s: Session, _w: string, _p: string, _i: string, _r: string, _signal?: AbortSignal) => b),
     linkVersions: vi.fn(async (_s: Session, _w: string, _p: string, _i: string, _parent: string, _child: string, _signal?: AbortSignal) => {}),
+    listAnnotations: vi.fn(async () => []),
+    appendAnnotation: vi.fn(async () => {throw new Error('Unexpected annotation write');}),
   };
 }
 function mount(client = clientMock(), records = [record,second,outside]) {

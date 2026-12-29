@@ -105,3 +105,41 @@ class GraphStore:
             tuple(VersionLink(scope, UUID(l["parent_id"]), UUID(l["child_id"]), LinkState.MANUAL,
                               UUID(l["proposed_by"])) for l in row["links"]),
         )
+
+
+    def list_annotations(self, principal: UUID, scope: VersionScope, version_id: UUID) -> list[dict] | None:
+        """List immutable revisions in insertion order; no recording or actor disclosure."""
+        _ids(version_id)
+        rows = self._read("SELECT echograph.graph_list_annotations(:p,:w,:j,:i,:v)",
+                          {**self._scope(principal, scope), "v": version_id})
+        return None if rows is None else [
+            {"id": UUID(row["id"]),
+             "previous_id": UUID(row["previous_id"]) if row["previous_id"] is not None else None,
+             "at_ms": row["at_ms"], "kind": row["kind"], "text": row["text"]} for row in rows
+        ]
+
+    def add_annotation(self, principal: UUID, scope: VersionScope, version_id: UUID, *,
+                       at_ms: int, kind: str, text: str, previous_id: UUID | None) -> dict | None:
+        """Append a note/milestone revision, or deny unavailable scope, cap or stale tip."""
+        _ids(version_id)
+        values = self._scope(principal, scope)
+        if previous_id is not None:
+            _ids(previous_id)
+        if type(at_ms) is not int or not 0 <= at_ms <= 300000:
+            raise GraphError("invalid annotation timestamp")
+        if not isinstance(kind, str) or kind not in ("note", "milestone"):
+            raise GraphError("invalid annotation kind")
+        if not isinstance(text, str) or any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in text):
+            raise GraphError("invalid annotation text")
+        body = text.strip()
+        if not 1 <= len(body) <= 500:
+            raise GraphError("invalid annotation text")
+        key = uuid4()
+        accepted = self._write(
+            "SELECT echograph.graph_add_annotation(:p,:w,:j,:i,:v,:k,:previous,:at_ms,:kind,:body)",
+            {**values, "v": version_id, "k": key, "previous": previous_id,
+             "at_ms": at_ms, "kind": kind, "body": body},
+        )
+        if not accepted:
+            return None
+        return {"id": key, "previous_id": previous_id, "at_ms": at_ms, "kind": kind, "text": body}

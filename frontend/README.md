@@ -69,7 +69,8 @@ credentials in browser build inputs, Git, issue comments or logs.
    fallback. Placement represents dependency depth, not recording chronology,
    musical similarity or automatic audio merging. Suggested relations and their
    confirmation workflow are not yet available.
-6. With two analyzed recordings, select source and candidate in **Compare two
+6. In the selected idea, load annotations for a version. Add a timestamped note or named milestone; append a revision to a current entry to preserve the original. Review the history after each confirmed save. This does not alter audio; viewers cannot add revisions.
+7. With two analyzed recordings, select source and candidate in **Compare two
    recordings**. Observe the returned numerical spans, observation coverage and
    pitch error, or an honest abstention. Neither result establishes a complete
    musical diff, influence, or calibrated confidence.
