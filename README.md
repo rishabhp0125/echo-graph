@@ -63,6 +63,33 @@ The separate deletion worker requires `ECHO_LOCAL_ANALYSIS=1`, the same private 
 
 The outcome concerns only the queued local original. Temporary analysis stages, backups, orphan files and hosted storage are outside this guarantee. There is no automatic queue drain or hosted erasure service. The walkthrough requires no deletion of real user recordings.
 
+### Passage search
+
+The restricted local profile also exposes
+`GET /api/workspaces/{workspace_id}/recordings/{recording_id}/passages`.
+Send the verified user's bearer token. The source must have a current authorized
+analysis, and candidates must have been explicitly indexed in the same workspace.
+The optional `limit` is 1–10 (default 5). The request takes no body and rejects
+unknown or repeated query parameters. The source is excluded from results.
+
+The response has `status`, `matches`, and `limitations`. Status is `ranked`,
+`insufficient_query_evidence`, or `no_comparable_passages`. Each match contains a
+`recording_id` and an `alignment` with source and candidate spans in seconds,
+matched observation count, coverage and pitch error in cents. Unmatched spans
+describe audio outside the alignment, without establishing structural changes.
+The service considers at most ten indexed acoustic candidates and excludes
+abstained alignments. Ranking uses sparse absolute-pitch evidence and is not
+calibrated match confidence. Unobserved audio is not compared, and transposed
+passages may be missed. This is a bounded heuristic without held-out musical
+evaluation.
+
+An unavailable or unauthorized source returns 404. Invalid parameters or a
+request body are rejected. Concurrent searches are limited to one per API
+process and may return 429 with `Retry-After: 1`. Service failures return 503.
+The local-only process limit does not provide shared hosted ingress protection.
+See the [browser walkthrough](frontend/README.md#local-walkthrough-not-an-acceptance-result)
+for indexing and searching.
+
 The local profile does not certify production credentials, real provider authorization, deployment, or held-out musical quality.
 
 ## Constraints and attribution

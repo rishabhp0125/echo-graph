@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { makeClient, readConfig, RequestError } from '../src/api';
+import { rankedPassage } from './passageFixture';
 
 const env = {
   VITE_API_URL: 'http://localhost:8000',
@@ -249,6 +250,78 @@ describe('private whole-recording retrieval', () => {
     expect(send).not.toHaveBeenCalled();
     await expect(makeClient(config, mockSend({detail:'private'}, 404), now).searchRecording(session, workspace.id, source, options))
       .rejects.toMatchObject({code: 'forbidden'});
+  });
+});
+
+describe('private passage search', () => {
+  const source = '24bbc127-9798-43fd-8469-90aa513ecaed';
+  const candidate = '2d229f11-ff05-4444-95b5-9ff6453db123';
+  const result = rankedPassage(candidate);
+  const run = (body: unknown, limit = 5) =>
+    makeClient(config, mockSend(body), now).searchPassages(session, workspace.id, source, limit);
+
+  it('sends only the scoped bearer GET and forwards cancellation', async () => {
+    const send = mockSend(result);
+    const controller = new AbortController();
+    const client = makeClient(config, send, now);
+    expect(await client.searchPassages(session, workspace.id, source, 5, controller.signal)).toEqual(result);
+    expect(send).toHaveBeenCalledExactlyOnceWith(
+      config.apiOrigin + '/api/workspaces/' + workspace.id + '/recordings/' + source + '/passages?limit=5',
+      expect.objectContaining({method: 'GET', cache: 'no-store', credentials: 'omit', redirect: 'error',
+        referrerPolicy: 'no-referrer', headers: {Authorization: 'Bearer ' + session.accessToken, Accept: 'application/json'}}),
+    );
+    const init = send.mock.calls[0][1]!;
+    expect(init.body).toBeUndefined();
+    controller.abort();
+    expect(init.signal?.aborted).toBe(true);
+  });
+
+  it.each(['insufficient_query_evidence', 'no_comparable_passages'])('accepts %s without matches', async status => {
+    const abstention = {...result, status, matches: []};
+    await expect(run(abstention)).resolves.toEqual(abstention);
+  });
+
+  it('rejects unsafe fields, invalid alignment, and inconsistent result scope', async () => {
+    const match = result.matches[0];
+    const second = {...match, recording_id: '7d229f11-ff05-4444-95b5-9ff6453db123'};
+    const abstained = {...match.alignment, status: 'abstained', reason: 'insufficient_periodic_observations',
+      source_span: null, candidate_span: null, source_coverage: null, candidate_coverage: null,
+      pitch_error_cents: null, matched_observations: 0, unmatched_source_before: null,
+      unmatched_source_after: null, unmatched_candidate_before: null, unmatched_candidate_after: null};
+    for (const body of [
+      {...result, status: 'source_unavailable'}, {...result, matches: []},
+      {...result, status: 'no_comparable_passages'}, {...result, limitations: ['unsupported']},
+      {...result, raw_observations: []}, {...result, matches: [match, second]},
+      {...result, matches: [{...match, job_id: 'private'}]},
+      {...result, matches: [{...match, recording_id: source.toUpperCase()}]},
+      {...result, matches: [{...match, recording_id: '../private'}]},
+      {...result, matches: [{...match, alignment: abstained}]},
+      {...result, matches: [{...match, alignment: {...match.alignment, candidate_span: {start_seconds: 5, end_seconds: 1}}}]},
+      {...result, matches: [{...match, alignment: {...match.alignment, private_trace: []}}]},
+    ]) await expect(run(body, 1)).rejects.toMatchObject({code: 'unavailable'});
+    await expect(run({...result, matches: [match, {...match, recording_id: candidate.toUpperCase()}]}))
+      .rejects.toMatchObject({code: 'unavailable'});
+  });
+
+  it('rejects invalid scope, unsupported limits and expired sessions before sending', async () => {
+    const send = mockSend(result);
+    const client = makeClient(config, send, now);
+    for (const limit of [0, 11, 1.5, NaN]) {
+      await expect(client.searchPassages(session, workspace.id, source, limit)).rejects.toMatchObject({code: 'invalid'});
+    }
+    await expect(client.searchPassages(session, workspace.id, '../private', 5)).rejects.toMatchObject({code: 'invalid'});
+    await expect(client.searchPassages(session, '../private', source, 5)).rejects.toMatchObject({code: 'invalid'});
+    await expect(client.searchPassages({...session, expiresAt: 0}, workspace.id, source, 5))
+      .rejects.toMatchObject({code: 'unauthorized'});
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it.each([[401, 'unauthorized'], [404, 'forbidden'], [429, 'rate_limited'], [503, 'unavailable']] as const)
+  ('sanitizes HTTP %s errors', async (status, code) => {
+    const client = makeClient(config, mockSend({detail: 'secret diagnostic'}, status), now);
+    const search = client.searchPassages(session, workspace.id, source, 5);
+    await expect(search).rejects.toMatchObject({code});
+    await expect(search).rejects.not.toThrow('secret diagnostic');
   });
 });
 
