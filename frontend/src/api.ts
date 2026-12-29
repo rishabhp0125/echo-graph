@@ -4,7 +4,8 @@ export type NamedGraphResource = {id: string; name: string};
 export type GraphVersion = {version_id: string; recording_id: string};
 export type GraphLink = {parent_id: string; child_id: string; state: 'manual'};
 export type GraphSnapshot = {versions: GraphVersion[]; links: GraphLink[]};
-export type Workspace = Readonly<{ id: string; name: string }>;
+type WorkspaceRole = 'owner' | 'editor' | 'contributor' | 'viewer' | 'unknown';
+export type Workspace = Readonly<{ id: string; name: string; role?: WorkspaceRole }>;
 export type Recording = Readonly<{
   id: string; workspace_id: string; filename: string; title: string;
   content_type: string; size_bytes: number; duration_seconds: number;
@@ -59,11 +60,15 @@ export class RequestError extends Error {
   }
 }
 
+export function isLoopbackHost(hostname: string): boolean {
+  return ['localhost', '127.0.0.1', '[::1]'].includes(hostname);
+}
+
 function origin(value: unknown, localHttp: boolean): string {
   try {
     if (typeof value !== 'string') throw new Error();
     const url = new URL(value);
-    const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+    const local = isLoopbackHost(url.hostname);
     if (
       (url.protocol !== 'https:' && !(localHttp && local && url.protocol === 'http:')) ||
       url.username || url.password || url.pathname !== '/' || url.search || url.hash
@@ -128,7 +133,11 @@ function workspace(value: unknown): Workspace {
       typeof value.name !== 'string' || value.name.length < 1) {
     throw new RequestError('unavailable');
   }
-  return { id: value.id, name: value.name };
+  const parsed: Workspace = { id: value.id, name: value.name };
+  if (!Object.hasOwn(value, 'role')) return parsed;
+  const role = value.role;
+  return { ...parsed, role: role === 'owner' || role === 'editor' || role === 'contributor' || role === 'viewer'
+    ? role : 'unknown' };
 }
 function recording(value: unknown, workspaceId: string): Recording {
   if (!record(value) || typeof value.id !== 'string' || !uuid.test(value.id) ||
@@ -292,6 +301,7 @@ function token(value: unknown): value is string {
 }
 
 export function makeClient(config: Config, send = fetch, now = Date.now) {
+  const recordingErasureEnabled = isLoopbackHost(new URL(config.apiOrigin).hostname);
   async function request(url: string, init: RequestInit, signal?: AbortSignal, recordingRequest = false) {
     const timeout = AbortSignal.timeout(recordingRequest && init.method === 'POST' ? 60_000 : 15_000);
     try {
@@ -331,6 +341,7 @@ export function makeClient(config: Config, send = fetch, now = Date.now) {
     return response;
   }
   return {
+    recordingErasureEnabled,
     async listProjects(session: Session, workspaceId: string, signal?: AbortSignal) {
       return graphList(await json(await graphRequest(session, projectPath(workspaceId), signal)),32);
     },
@@ -414,6 +425,16 @@ export function makeClient(config: Config, send = fetch, now = Date.now) {
       const value = await json(response);
       if (!Array.isArray(value) || value.length > 50) throw new RequestError('unavailable');
       return value.map(item => recording(item, id));
+    },
+    async requestRecordingErasure(session: Session, workspaceId: string, recordingId: string, signal?: AbortSignal): Promise<void> {
+      if (!recordingErasureEnabled) throw new RequestError('forbidden');
+      const path = '/api/workspaces/' + validWorkspaceId(workspaceId) + '/recordings/' + validWorkspaceId(recordingId);
+      const response = await request(config.apiOrigin + path, {
+        method: 'DELETE', headers: { Authorization: authorization(session), Accept: 'application/json' },
+      }, signal, true);
+      if (response.status !== 202) unavailable();
+      const value = await json(response);
+      if (!record(value) || !exactKeys(value, ['status']) || value.status !== 'erasure_requested') unavailable();
     },
     async enqueueAnalysis(session: Session, workspaceId: string, recordingId: string, signal?: AbortSignal): Promise<AnalysisJob> {
       const path = '/api/workspaces/' + validWorkspaceId(workspaceId) + '/recordings/' +

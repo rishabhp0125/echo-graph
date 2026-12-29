@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import { RequestError } from './api';
+import { isLoopbackHost, RequestError } from './api';
 import SearchPanel from './SearchPanel';
 import GraphPanel from './GraphPanel';
 import ComparisonPanel from './ComparisonPanel';
@@ -62,10 +62,19 @@ function Recordings({ client, session, workspace, onExpired }: {
   const [notice, setNotice] = useState('');
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
+  const [requestingErasure, setRequestingErasure] = useState(false);
+  const [erasureError, setErasureError] = useState('');
   const [refresh, setRefresh] = useState(0);
   const [attested, setAttested] = useState(false);
   const fileInput = useRef<HTMLInputElement | null>(null);
   const uploadRequest = useRef<AbortController | null>(null);
+  const erasureRequest = useRef<AbortController | null>(null);
+  // The current workspace response may omit the role. Only the server can
+  // authorize the request, even when the last known role was owner.
+  const canRequestErasure = client.recordingErasureEnabled && isLoopbackHost(window.location.hostname) &&
+    (workspace.role === undefined || workspace.role === 'owner');
+  const busy = loading || uploading || requestingErasure;
+  const panelsReady = !loading && !requestingErasure;
 
   const fail = useCallback((err: unknown) => {
     if (err instanceof RequestError && err.code === 'unauthorized') onExpired();
@@ -86,11 +95,54 @@ function Recordings({ client, session, workspace, onExpired }: {
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
   }, [client, session, workspace.id, refresh, fail]);
-  useEffect(() => () => uploadRequest.current?.abort(), []);
+  useEffect(() => () => {
+    uploadRequest.current?.abort();
+    erasureRequest.current?.abort();
+  }, []);
+
+  async function requestErasure(recording: Recording) {
+    if (!canRequestErasure || loading || uploadRequest.current || erasureRequest.current ||
+        recording.workspace_id !== workspace.id || !records.includes(recording)) return;
+    if (!window.confirm(
+      'Request permanent deletion of “' + recording.title + '” (' + recording.filename + ')?\n\n' +
+      'If accepted, the recording, its analysis, and related version references become unavailable. ' +
+      'Erasure of the original file is processed separately.',
+    )) return;
+
+    const controller = new AbortController();
+    erasureRequest.current = controller;
+    setRequestingErasure(true);
+    setErasureError('');
+    setNotice('');
+    try {
+      await client.requestRecordingErasure(session, workspace.id, recording.id, controller.signal);
+      if (!controller.signal.aborted) {
+        setNotice('Erasure requested. Physical erasure is processed separately.');
+      }
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      if (err instanceof RequestError && err.code === 'unauthorized') {
+        onExpired();
+        return;
+      }
+      setErasureError(err instanceof RequestError && err.code === 'forbidden'
+        ? 'This recording or deletion action is unavailable.'
+        : 'The erasure request could not be confirmed. Check the refreshed library before trying again.');
+    } finally {
+      erasureRequest.current = null;
+    }
+    if (!controller.signal.aborted) {
+      // Even a failed response may have followed revocation on the server.
+      // Refresh the list and remount panels before displaying any new results.
+      setLoading(true);
+      setRequestingErasure(false);
+      setRefresh(value => value + 1);
+    }
+  }
 
   async function upload(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (uploadRequest.current || loading || !attested) return;
+    if (uploadRequest.current || erasureRequest.current || loading || !attested) return;
     const form = event.currentTarget;
     const data = new FormData(form);
     const file = fileInput.current?.files?.[0];
@@ -99,6 +151,7 @@ function Recordings({ client, session, workspace, onExpired }: {
     uploadRequest.current = controller;
     setUploading(true);
     setError('');
+    setErasureError('');
     setNotice('');
     try {
       await client.uploadRecording(session, workspace.id, file, String(data.get('title') ?? ''), attested, controller.signal);
@@ -127,30 +180,33 @@ function Recordings({ client, session, workspace, onExpired }: {
   return <section className="panel recordings" aria-labelledby="recording-title">
     <div className="section-heading">
       <h2 id="recording-title">{workspace.name} recordings</h2>
-      <button type="button" className="secondary" disabled={loading || uploading}
-        onClick={() => { setNotice(''); setRefresh(value => value + 1); }}>Refresh recordings</button>
+      <button type="button" className="secondary" disabled={busy}
+        onClick={() => { setNotice(''); setErasureError(''); setRefresh(value => value + 1); }}>Refresh recordings</button>
     </div>
     <p>Select only audio you are authorized to upload and analyze. WAV only, up to 20 MiB and five minutes. Recordings remain private.</p>
     <form onSubmit={upload}>
-      <label>Recording title<input name="title" required maxLength={120} disabled={loading || uploading} /></label>
-      <label>WAV recording<input ref={fileInput} type="file" accept=".wav,audio/wav,audio/x-wav" onChange={() => setAttested(false)} required disabled={loading || uploading} /></label>
+      <label>Recording title<input name="title" required maxLength={120} disabled={busy} /></label>
+      <label>WAV recording<input ref={fileInput} type="file" accept=".wav,audio/wav,audio/x-wav" onChange={() => setAttested(false)} required disabled={busy} /></label>
       <label className="attestation"><input type="checkbox" checked={attested}
-        onChange={event => setAttested(event.target.checked)} disabled={loading || uploading} required />
+        onChange={event => setAttested(event.target.checked)} disabled={busy} required />
         I confirm I have the rights to upload and privately analyze this recording.</label>
-      <button type="submit" disabled={loading || uploading || !attested}>{uploading ? 'Uploading…' : 'Upload recording'}</button>
+      <button type="submit" disabled={busy || !attested}>{uploading ? 'Uploading…' : 'Upload recording'}</button>
     </form>
     {notice && <p role="status">{notice}</p>}
+    {requestingErasure && <p role="status">Requesting erasure…</p>}
+    {erasureError && <p role="alert" className="error">{erasureError}</p>}
     {error && <p role="alert" className="error">{error}</p>}
     {loading ? <p role="status">Loading recordings…</p> :
-      records.length ? <LibraryFilter key={workspace.id + ':' + refresh} workspaceId={workspace.id} records={records} /> :
+      records.length ? <LibraryFilter key={workspace.id + ':' + refresh} workspaceId={workspace.id} records={records}
+        onRequestErasure={canRequestErasure ? requestErasure : undefined} erasureDisabled={busy} /> :
           !error && <p>No recordings yet.</p>}
-    {!loading && records.length > 0 && <AnalysisPanel key={"analysis:" + refresh} client={client} session={session}
+    {panelsReady && records.length > 0 && <AnalysisPanel key={"analysis:" + refresh} client={client} session={session}
       workspaceId={workspace.id} records={records} onExpired={onExpired} />}
-    {!loading && records.length > 0 && <SearchPanel key={"search:" + refresh} client={client} session={session}
+    {panelsReady && records.length > 0 && <SearchPanel key={"search:" + refresh} client={client} session={session}
       workspaceId={workspace.id} records={records} onExpired={onExpired} />}
-    {!loading && !error && <GraphPanel key={"graph:" + refresh} client={client} session={session}
+    {panelsReady && !error && <GraphPanel key={"graph:" + refresh} client={client} session={session}
       workspaceId={workspace.id} records={records} onExpired={onExpired} />}
-    {!loading && records.length > 1 && <ComparisonPanel key={"comparison:" + refresh} client={client} session={session}
+    {panelsReady && records.length > 1 && <ComparisonPanel key={"comparison:" + refresh} client={client} session={session}
       workspaceId={workspace.id} records={records} onExpired={onExpired} />}
   </section>;
 }
