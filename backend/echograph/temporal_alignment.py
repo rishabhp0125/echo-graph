@@ -129,6 +129,16 @@ def _diverse(values):
     return False
 
 
+def has_sufficient_pitch_observations(pitch: PitchAnalysis) -> bool:
+    """Check the same absolute-pitch evidence prerequisites as alignment.
+
+    Do not require an equal-tempered pitch-class histogram: the local
+    correspondence baseline operates on measured absolute frequencies.
+    """
+    values = _observations(pitch)
+    return sum(v is not None for v in values) >= _MIN_MATCHES and _diverse(values)
+
+
 def _local(left, right, *, trace=False):
     """Smith-Waterman with O(m*n) bounded work and byte-sized traceback.
 
