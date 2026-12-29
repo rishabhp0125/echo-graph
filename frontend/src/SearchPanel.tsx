@@ -1,19 +1,81 @@
 import { useEffect, useRef, useState } from 'react';
 import { RequestError } from './api';
-import type { Client, PassageResult, Recording, SearchComponent, SearchResult, Session } from './api';
+import type { Client, PassageResult, Recording, SearchComponent, SearchMatch, SearchResult, Session } from './api';
 import type { ComparisonSpan } from './comparisonContract';
 
 const DISPLAY_LIMIT = 5;
+const WEIGHTED_CANDIDATE_LIMIT = 10;
+const WEIGHT_OPTIONS = [10, 20, 30, 40, 50, 60, 70, 80, 90];
+const MAX_FILTER_LENGTH = 160;
+type SearchMode = SearchComponent | 'weighted';
+type LibrarySearchMatch = { recording: Recording; match: SearchMatch };
+
+function normalizedText(value: string): string {
+  return value.normalize('NFC').toLowerCase();
+}
+
+function WeightedResults({ candidates, acousticWeight, query }: {
+  candidates: LibrarySearchMatch[]; acousticWeight: number; query: string;
+}) {
+  const terms = normalizedText(query).trim().split(/\s+/u).filter(Boolean);
+  const visible = candidates.filter(({recording}) => {
+    const title = normalizedText(recording.title);
+    const filename = normalizedText(recording.filename);
+    return terms.every(term => title.includes(term) || filename.includes(term));
+  });
+  const weighted: (LibrarySearchMatch & { distance: number; pitchDistance: number })[] = [];
+  const fallback: LibrarySearchMatch[] = [];
+  for (const entry of visible) {
+    const pitchDistance = entry.match.evidence.pitch_class_distance;
+    if (pitchDistance === null) {
+      fallback.push(entry);
+    } else {
+      // The validated acoustic response guarantees that selected_distance is acoustic.
+      const distance = (acousticWeight * entry.match.selected_distance + (100 - acousticWeight) * pitchDistance) / 100;
+      weighted.push({...entry, distance, pitchDistance});
+    }
+  }
+  weighted.sort((left, right) => left.distance - right.distance);
+
+  return <>
+    <p role="status">Showing {visible.length} of {candidates.length} returned acoustic candidates.</p>
+    {!visible.length && <p>No returned candidates match the title or filename filter.</p>}
+    {weighted.length > 0 && <section aria-labelledby="weighted-results-title">
+      <h4 id="weighted-results-title">Weighted results</h4>
+      <ol className="recording-list">{weighted.map(({recording, match, distance, pitchDistance}) => <li key={recording.id}>
+        <strong>{recording.title} — {recording.filename}</strong>
+        <span>Weighted distance: {distance.toFixed(3)}</span>
+        <span>Acoustic distance: {match.selected_distance.toFixed(3)}</span>
+        <span>Pitch-class distance: {pitchDistance.toFixed(3)}</span>
+        <span>Analysis span: {match.analysis_span_seconds[0].toFixed(2)}–{match.analysis_span_seconds[1].toFixed(2)} s</span>
+      </li>)}</ol>
+    </section>}
+    {fallback.length > 0 && <section aria-labelledby="acoustic-fallback-title">
+      <h4 id="acoustic-fallback-title">Acoustic-only fallback</h4>
+      <p>Pitch-class distance is unavailable for these recording pairs. They are ranked separately by acoustic distance.</p>
+      <ol className="recording-list">{fallback.map(({recording, match}) => <li key={recording.id}>
+        <strong>{recording.title} — {recording.filename}</strong>
+        <span>Acoustic distance: {match.selected_distance.toFixed(3)}</span>
+        <span>Analysis span: {match.analysis_span_seconds[0].toFixed(2)}–{match.analysis_span_seconds[1].toFixed(2)} s</span>
+      </li>)}</ol>
+    </section>}
+  </>;
+}
 
 function timeRange(span: ComparisonSpan): string {
   return span.start_seconds.toFixed(2) + '–' + span.end_seconds.toFixed(2) + ' s';
 }
 
-export default function SearchPanel({ client, session, workspaceId, records, onExpired }: {
-  client: Client; session: Session; workspaceId: string; records: Recording[]; onExpired: () => void;
-}) {
+type SearchPanelProps = {
+  client: Pick<Client, 'indexRecording' | 'searchRecording' | 'searchPassages'>;
+  session: Session; workspaceId: string; records: Recording[]; onExpired: () => void;
+};
+
+function CurrentSearch({ client, session, workspaceId, records, onExpired }: SearchPanelProps) {
   const [sourceId, setSourceId] = useState('');
-  const [component, setComponent] = useState<SearchComponent>('acoustic');
+  const [mode, setMode] = useState<SearchMode>('acoustic');
+  const [acousticWeight, setAcousticWeight] = useState(50);
+  const [query, setQuery] = useState('');
   const [rotation, setRotation] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
@@ -34,6 +96,8 @@ export default function SearchPanel({ client, session, workspaceId, records, onE
   }
   const visible = libraryMatches(result?.matches ?? []);
   const visiblePassages = libraryMatches(passages?.matches ?? []);
+  const weighted = mode === 'weighted';
+  const scopeChanged = result && visible.length !== result.matches.length;
 
   function reset() { setResult(null); setPassages(null); setNotice(''); setError(''); }
 
@@ -55,11 +119,13 @@ export default function SearchPanel({ client, session, workspaceId, records, onE
           } else setPassages(found);
         }
       } else {
+        const component = weighted ? 'acoustic' : mode;
         const matches = await client.searchRecording(session, workspaceId, source.id, {
-          component, limit: DISPLAY_LIMIT, transposition_invariant: component === 'pitch_class' && rotation,
+          component, limit: weighted ? WEIGHTED_CANDIDATE_LIMIT : DISPLAY_LIMIT,
+          transposition_invariant: component === 'pitch_class' && rotation,
         }, controller.signal);
         if (!controller.signal.aborted) {
-          if (matches.matches.some(match => !current.some(item => item.id === match.recording_id))) {
+          if (libraryMatches(matches.matches).length !== matches.matches.length) {
             setError('Search results do not match the current library. Refresh recordings and try again.');
           } else setResult(matches);
         }
@@ -87,18 +153,35 @@ export default function SearchPanel({ client, session, workspaceId, records, onE
       <option value="">Choose a recording</option>
       {current.map(item => <option key={item.id} value={item.id}>{item.title} — {item.filename}</option>)}
     </select></label>
-    <p>Whole-recording search ranks candidates by the selected numeric component.</p>
-    <label>Compare by<select value={component} disabled={busy} onChange={event => {
-      setComponent(event.target.value as SearchComponent); setRotation(false); reset();
+    <p>Whole-recording search ranks candidates by the selected distance or weighted combination.</p>
+    <label>Compare by<select value={mode} disabled={busy} onChange={event => {
+      setMode(event.target.value as SearchMode); setRotation(false); setQuery(''); reset();
     }}>
       <option value="acoustic">Acoustic statistics</option>
       <option value="pitch_class">Unordered pitch classes</option>
+      <option value="weighted">Weighted acoustic and pitch-class distances</option>
     </select></label>
-    {component === 'pitch_class' && <label>Pitch-class comparison<select value={rotation ? 'rotate' : 'fixed'}
+    {mode === 'pitch_class' && <label>Pitch-class comparison<select value={rotation ? 'rotate' : 'fixed'}
       disabled={busy} onChange={event => { setRotation(event.target.value === 'rotate'); reset(); }}>
       <option value="fixed">Fixed pitch classes</option>
       <option value="rotate">Allow histogram rotation</option>
     </select></label>}
+    {weighted && <>
+      <label>Acoustic weight<select value={acousticWeight}
+        onChange={event => setAcousticWeight(Number(event.target.value))}>
+        {WEIGHT_OPTIONS.map(weight => <option key={weight} value={weight}>
+          {weight}% acoustic / {100 - weight}% pitch class
+        </option>)}
+      </select></label>
+      <label>Filter returned candidates by title or filename
+        <input type="search" value={query} maxLength={MAX_FILTER_LENGTH} autoComplete="off"
+          onChange={event => setQuery(event.target.value.slice(0, MAX_FILTER_LENGTH))} />
+      </label>
+      <p>Weighted search uses up to {WEIGHTED_CANDIDATE_LIMIT} indexed candidates returned by acoustic distance.
+        It multiplies each distance by its selected weight and adds them, using fixed pitch classes.
+        Lower distances rank first and ties keep acoustic order. The title and filename filter only narrows
+        the returned candidates. Distances give no calibrated confidence.</p>
+    </>}
     <div className="section-heading">
       <button type="button" className="secondary" disabled={busy || !source} onClick={() => run('index')}>Index selected recording</button>
       <button type="button" disabled={busy || !source} onClick={() => run('search')}>Search similar recordings</button>
@@ -112,10 +195,13 @@ export default function SearchPanel({ client, session, workspaceId, records, onE
     {notice && <p role="status">{notice}</p>}
     {error && <p role="alert" className="error">{error}</p>}
     {result?.status === 'insufficient_query_evidence' && <p role="status">Not enough supported evidence in the source recording.</p>}
-    {result && result.status !== 'insufficient_query_evidence' && !visible.length &&
+    {scopeChanged && <p role="alert" className="error">Search results do not match the current library. Refresh recordings and try again.</p>}
+    {result?.status === 'no_comparable_candidates' &&
       <p role="status">No comparable indexed recordings in the current library.</p>}
-    {result?.source_span_seconds && <p>Source analysis span: {result.source_span_seconds[0].toFixed(2)}–{result.source_span_seconds[1].toFixed(2)} s</p>}
-    {visible.length > 0 && <div>
+    {!scopeChanged && source && result?.source_span_seconds && <p>Source analysis span: {result.source_span_seconds[0].toFixed(2)}–{result.source_span_seconds[1].toFixed(2)} s</p>}
+    {!scopeChanged && weighted && visible.length > 0 &&
+      <WeightedResults candidates={visible} acousticWeight={acousticWeight} query={query} />}
+    {!scopeChanged && !weighted && visible.length > 0 && <div>
       <p>Measured distance: lower means closer on the selected numerical component; it is not match confidence.</p>
       <ul className="recording-list">{visible.map(({recording, match}) => <li key={recording.id}>
         <strong>{recording.title}</strong>
@@ -144,4 +230,8 @@ export default function SearchPanel({ client, session, workspaceId, records, onE
         </li>)}</ol>
       </section>}
   </section>;
+}
+
+export default function SearchPanel(props: SearchPanelProps) {
+  return <CurrentSearch key={props.workspaceId} {...props} />;
 }
