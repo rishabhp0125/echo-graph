@@ -1,5 +1,5 @@
 // Browser-only network boundary. The backend remains authoritative for access.
-import { parseComparisonResult, type ComparisonResult } from './comparisonContract';
+import { parseComparisonResult, type ComparisonResult, type ComparisonSpan } from './comparisonContract';
 export type NamedGraphResource = {id: string; name: string};
 export type GraphVersion = {version_id: string; recording_id: string};
 export type GraphLink = {parent_id: string; child_id: string; state: 'manual'};
@@ -32,6 +32,23 @@ export type SearchResult = Readonly<{
   source_span_seconds: readonly [number, number] | null;
   matches: readonly SearchMatch[]; limitations: readonly string[];
 }>;
+export type PassageMatch = Readonly<{
+  recording_id: string;
+  alignment: ComparisonResult & Readonly<{
+    status: 'aligned'; source_span: ComparisonSpan; candidate_span: ComparisonSpan;
+  }>;
+}>;
+export type PassageResult = Readonly<{
+  status: 'ranked' | 'insufficient_query_evidence' | 'no_comparable_passages';
+  matches: readonly PassageMatch[];
+  limitations: readonly typeof PASSAGE_LIMITATIONS[number][];
+}>;
+const PASSAGE_LIMITATIONS = [
+  'indexed_candidates_only',
+  'bounded_sparse_absolute_pitch_alignment',
+  'abstentions_excluded',
+  'ranking_not_calibrated_match_confidence',
+] as const;
 const RETRIEVAL_LIMITATIONS = [
   'whole_analyzed_recording_not_matched_passage',
   'indexed_candidates_only',
@@ -291,6 +308,28 @@ function searchResult(value: unknown, sourceId: string, expected: SearchOptions)
     transposition_invariant: expected.transposition_invariant, source_span_seconds: sourceSpan,
     matches, limitations: [...RETRIEVAL_LIMITATIONS]};
 }
+function passageResult(value: unknown, sourceId: string, limit: number): PassageResult {
+  if (!record(value) || !exactKeys(value, ['status', 'matches', 'limitations']) ||
+      (value.status !== 'ranked' && value.status !== 'insufficient_query_evidence' &&
+        value.status !== 'no_comparable_passages') ||
+      !Array.isArray(value.matches) || value.matches.length > limit ||
+      (value.status === 'ranked') !== (value.matches.length > 0) ||
+      !Array.isArray(value.limitations) || value.limitations.length !== PASSAGE_LIMITATIONS.length ||
+      !PASSAGE_LIMITATIONS.every((item, index) => (value.limitations as unknown[])[index] === item)) unavailable();
+
+  const seen = new Set([sourceId.toLowerCase()]);
+  const matches: PassageMatch[] = value.matches.map(item => {
+    if (!record(item) || !exactKeys(item, ['recording_id', 'alignment']) ||
+        typeof item.recording_id !== 'string' || !uuid.test(item.recording_id) ||
+        seen.has(item.recording_id.toLowerCase())) unavailable();
+    seen.add(item.recording_id.toLowerCase());
+    const alignment = parseComparisonResult(item.alignment);
+    const {status, source_span, candidate_span} = alignment;
+    if (status !== 'aligned' || source_span === null || candidate_span === null) unavailable();
+    return {recording_id: item.recording_id, alignment: {...alignment, status, source_span, candidate_span}};
+  });
+  return {status: value.status, matches, limitations: [...PASSAGE_LIMITATIONS]};
+}
 function validWorkspaceId(value: string): string {
   if (typeof value !== 'string' || !uuid.test(value)) throw new RequestError('invalid');
   return value;
@@ -478,6 +517,17 @@ export function makeClient(config: Config, send = fetch, now = Date.now) {
         method: 'GET', headers: {Authorization: authorization(session), Accept: 'application/json'},
       }, signal, true);
       return searchResult(await json(response), recordingId, expected);
+    },
+    async searchPassages(session: Session, workspaceId: string, recordingId: string,
+                         limit: number, signal?: AbortSignal): Promise<PassageResult> {
+      const path = '/api/workspaces/' + validWorkspaceId(workspaceId) + '/recordings/' +
+        validWorkspaceId(recordingId) + '/passages';
+      if (!Number.isInteger(limit) || limit < 1 || limit > 10) throw new RequestError('invalid');
+      const response = await request(config.apiOrigin + path + '?limit=' + limit, {
+        method: 'GET', headers: {Authorization: authorization(session), Accept: 'application/json'},
+      }, signal, true);
+      if (response.status !== 200) unavailable();
+      try { return passageResult(await json(response), recordingId, limit); } catch { unavailable(); }
     },
     async uploadRecording(session: Session, workspaceId: string, file: File, title: string,
                           authorized: boolean, signal?: AbortSignal): Promise<Recording> {

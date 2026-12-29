@@ -2,7 +2,7 @@
 
 This initial application signs users into an existing verified Supabase Auth
 account, lists server-authorized workspaces, and creates a private workspace.
-The browser also contains a private WAV library, analysis status and whole-recording retrieval, manual version history, and a limited numerical comparison panel. These require the explicitly configured restricted backend profile; this is not a complete recording library, sign-up/invitation UI or public demo.
+The browser also contains a private WAV library, analysis status, whole-recording and passage retrieval, manual version history, and a limited numerical comparison panel. These require the explicitly configured restricted backend profile; this is not a complete recording library, sign-up/invitation UI or public demo.
 
 ## Local build
 
@@ -52,11 +52,19 @@ credentials in browser build inputs, Git, issue comments or logs.
    recordings**. Select a recording and a numeric component and search. This is
    a limited whole-recording candidate baseline, not humming/passage retrieval
    or calibrated musical similarity.
-4. In **Manual version history**, load projects, create a project and idea,
+4. In **Find similar recordings**, index each analyzed candidate with **Index
+   selected recording**. Select the source recording and choose **Search for
+   passages**. Results show source and candidate time ranges in seconds from
+   each recording's start. Up to five results are ranked from at most ten
+   indexed acoustic candidates. Abstained alignments are omitted. The sparse
+   absolute-pitch heuristic can miss transposed passages and does not provide
+   calibrated confidence. Insufficient evidence or no comparable passages can
+   produce an empty result.
+5. In **Manual version history**, load projects, create a project and idea,
    add recordings as versions, then select explicit parent and child versions
    and create a manual link. The server checks scope and cycles; the browser
    refreshes authoritative data rather than assuming a write succeeded.
-5. With two analyzed recordings, select source and candidate in **Compare two
+6. With two analyzed recordings, select source and candidate in **Compare two
    recordings**. Observe the returned numerical spans, observation coverage and
    pitch error, or an honest abstention. Neither result establishes a complete
    musical diff, influence, or calibrated confidence.
