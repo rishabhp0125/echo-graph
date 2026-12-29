@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import App from '../src/App';
 import { RequestError } from '../src/api';
@@ -17,11 +17,13 @@ const job: AnalysisJob = {id:'bddf100d-1111-4222-8333-123456789abc', workspace_i
 function mockedClient() {
   const session: Session = { accessToken: 'test-access-token', expiresAt: Date.now() + 60_000 };
   return {
+    recordingErasureEnabled: true,
     signIn: vi.fn(async () => session),
     signOut: vi.fn(async () => {}),
     listWorkspaces: vi.fn(async (): Promise<Workspace[]> => [workspace]),
     createWorkspace: vi.fn(async () => ({ id: workspace.id, name: 'New workspace' })),
     listRecordings: vi.fn(async (_session: Session, _workspaceId: string, _signal?: AbortSignal): Promise<Recording[]> => []),
+    requestRecordingErasure: vi.fn(async (_session: Session, _workspaceId: string, _recordingId: string, _signal?: AbortSignal): Promise<void> => {}),
     enqueueAnalysis: vi.fn(async (_session: Session, _workspaceId: string, _recordingId: string, _signal?: AbortSignal): Promise<AnalysisJob> => job),
     getAnalysisStatus: vi.fn(async (_session: Session, _workspaceId: string, _recordingId: string, _signal?: AbortSignal): Promise<AnalysisJob> => job),
     listProjects: vi.fn(async () => []),
@@ -45,8 +47,103 @@ async function signIn() {
 }
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   localStorage.clear();
   sessionStorage.clear();
+});
+
+describe('local recording erasure requests', () => {
+  const action = /Request deletion of Calibration/;
+  const accepted = 'Erasure requested. Physical erasure is processed separately.';
+
+  it('requires confirmation, keeps the row pending and reloads the authorized library after acceptance', async () => {
+    const client = mockedClient();
+    client.listWorkspaces.mockResolvedValueOnce([{ ...workspace, role: 'owner' }]);
+    client.listRecordings.mockResolvedValueOnce([recording]).mockResolvedValueOnce([]);
+    let resolve!: () => void;
+    client.requestRecordingErasure.mockImplementationOnce(() => new Promise<void>(done => { resolve = done; }));
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true);
+    render(<App client={client} />);
+    await signIn();
+    fireEvent.click(await screen.findByRole('button', { name: workspace.name }));
+    const erase = await screen.findByRole('button', { name: action }) as HTMLButtonElement;
+    expect(screen.getByRole('heading', { name: 'Recording analysis' })).toBeTruthy();
+    fireEvent.click(erase);
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('Calibration” (calibration.wav)'));
+    expect(client.requestRecordingErasure).not.toHaveBeenCalled();
+    fireEvent.click(erase);
+    expect(client.requestRecordingErasure).toHaveBeenCalledWith(expect.anything(), workspace.id, recording.id, expect.any(AbortSignal));
+    expect(erase.disabled).toBe(true);
+    fireEvent.click(erase);
+    expect(client.requestRecordingErasure).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('heading', { name: 'Recording analysis' })).toBeNull();
+    expect(screen.getByText(recording.title)).toBeTruthy();
+    expect(screen.queryByText(accepted)).toBeNull();
+    await act(async () => resolve());
+    expect(await screen.findByText(accepted)).toBeTruthy();
+    expect(await screen.findByText('No recordings yet.')).toBeTruthy();
+    expect(screen.queryByText(recording.title)).toBeNull();
+    expect(client.listRecordings).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['viewer', 'remote API'] as const)('hides the deletion control for %s', async restriction => {
+    const client = mockedClient();
+    if (restriction === 'viewer') client.listWorkspaces.mockResolvedValueOnce([{ ...workspace, role: 'viewer' }]);
+    else client.recordingErasureEnabled = false;
+    client.listRecordings.mockResolvedValueOnce([recording]);
+    render(<App client={client} />);
+    await signIn();
+    fireEvent.click(await screen.findByRole('button', { name: workspace.name }));
+    await screen.findByText(recording.title);
+    expect(screen.queryByRole('button', { name: action })).toBeNull();
+  });
+
+  it.each([
+    ['forbidden', 'This recording or deletion action is unavailable.'],
+    ['unavailable', 'The erasure request could not be confirmed. Check the refreshed library before trying again.'],
+  ] as const)('refreshes after %s without claiming acceptance or retrying', async (code, expectedError) => {
+    const client = mockedClient();
+    client.listRecordings.mockResolvedValue([recording]);
+    client.requestRecordingErasure.mockRejectedValueOnce(new RequestError(code));
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    render(<App client={client} />);
+    await signIn();
+    fireEvent.click(await screen.findByRole('button', { name: workspace.name }));
+    fireEvent.click(await screen.findByRole('button', { name: action }));
+    expect(await screen.findByText(expectedError)).toBeTruthy();
+    expect(await screen.findByRole('button', { name: action })).toBeTruthy();
+    expect(screen.queryByText(accepted)).toBeNull();
+    expect(client.requestRecordingErasure).toHaveBeenCalledTimes(1);
+    expect(client.listRecordings).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['workspace switch', 'sign-out'])('aborts on %s and discards a late response', async departure => {
+    const client = mockedClient();
+    const other = { id: '2d229f11-ff05-4444-95b5-9ff6453db123', name: 'Other workspace' };
+    client.listWorkspaces.mockResolvedValue([workspace, other]);
+    client.listRecordings.mockResolvedValueOnce([recording]);
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    let resolve!: () => void;
+    client.requestRecordingErasure.mockImplementationOnce(() => new Promise<void>(done => { resolve = done; }));
+    render(<App client={client} />);
+    await signIn();
+    fireEvent.click(await screen.findByRole('button', { name: workspace.name }));
+    fireEvent.click(await screen.findByRole('button', { name: action }));
+    const signal = client.requestRecordingErasure.mock.calls[0][3]!;
+    if (departure === 'workspace switch') {
+      fireEvent.click(screen.getByRole('button', { name: other.name }));
+      await screen.findByText('No recordings yet.');
+    } else {
+      fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+      await screen.findByRole('heading', { name: 'Sign in' });
+      await signIn();
+    }
+    expect(signal.aborted).toBe(true);
+    await act(async () => resolve());
+    expect(screen.queryByText(accepted)).toBeNull();
+    expect(screen.queryByText(recording.title)).toBeNull();
+    expect(client.listRecordings).toHaveBeenCalledTimes(departure === 'workspace switch' ? 2 : 1);
+  });
 });
 
 describe('private workspace session', () => {

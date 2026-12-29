@@ -72,6 +72,13 @@ describe('session and workspace requests', () => {
     expect(JSON.parse(init?.body as string)).toEqual({ name: 'Workspace' });
     expect(await makeClient(config, mockSend([workspace]), now).listWorkspaces(session)).toEqual([workspace]);
   });
+  it('preserves workspace roles when the server supplies them, without inferring roles', async () => {
+    const owner = { ...workspace, role: 'owner' };
+    const viewer = { ...workspace, role: 'viewer' };
+    const invalid = { ...workspace, role: 'admin' };
+    const client = makeClient(config, mockSend([workspace, owner, viewer, invalid]), now);
+    expect(await client.listWorkspaces(session)).toEqual([workspace, owner, viewer, { ...workspace, role: 'unknown' }]);
+  });
   it('never sends expired session, invalid workspace name or malformed token', async () => {
     const send = mockSend([]);
     const client = makeClient(config, send, now);
@@ -156,6 +163,40 @@ describe('workspace recording requests', () => {
       expect(error).toMatchObject({ code });
       expect(error.message).not.toContain('private-detail');
     }
+  });
+
+  it('sends an authenticated bodyless DELETE and accepts only the erasure-request acknowledgement', async () => {
+    const send = mockSend({ status: 'erasure_requested' }, 202);
+    const client = makeClient(config, send, now);
+    await expect(client.requestRecordingErasure(session, workspace.id, recording.id)).resolves.toBeUndefined();
+    expect(send.mock.calls[0]).toEqual([
+      'http://localhost:8000/api/workspaces/' + workspace.id + '/recordings/' + recording.id,
+      expect.objectContaining({ method: 'DELETE', cache: 'no-store', redirect: 'error', credentials: 'omit',
+        headers: { Authorization: 'Bearer ' + session.accessToken, Accept: 'application/json' } }),
+    ]);
+    expect(send.mock.calls[0][1]).not.toHaveProperty('body');
+    for (const [status, body] of [
+      [200, { status: 'erasure_requested' }],
+      [202, { status: 'erased' }],
+      [202, { status: 'erasure_requested', object_key: 'private' }],
+    ] as const) {
+      await expect(makeClient(config, mockSend(body, status), now).requestRecordingErasure(session, workspace.id, recording.id))
+        .rejects.toMatchObject({ code: 'unavailable' });
+    }
+  });
+
+  it('rejects erasure outside loopback, invalid targets, expired sessions and missing access', async () => {
+    const send = mockSend({ status: 'erasure_requested' }, 202);
+    const remote = makeClient({ ...config, apiOrigin: 'https://api.example.test' }, send, now);
+    await expect(remote.requestRecordingErasure(session, workspace.id, recording.id)).rejects.toMatchObject({ code: 'forbidden' });
+    const client = makeClient(config, send, now);
+    await expect(client.requestRecordingErasure(session, workspace.id, '../outside')).rejects.toMatchObject({ code: 'invalid' });
+    await expect(client.requestRecordingErasure({ ...session, expiresAt: now() }, workspace.id, recording.id))
+      .rejects.toMatchObject({ code: 'unauthorized' });
+    expect(send).not.toHaveBeenCalled();
+    const denied = makeClient(config, mockSend({ detail: 'private-detail' }, 404), now);
+    await expect(denied.requestRecordingErasure(session, workspace.id, recording.id))
+      .rejects.toMatchObject({ code: 'forbidden', message: 'This workspace or action is not available to you.' });
   });
 });
 

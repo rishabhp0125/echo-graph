@@ -1,7 +1,12 @@
 import { useState } from 'react';
 import type { Recording } from './api';
 
-type Props = { workspaceId: string; records: readonly Recording[] };
+type Props = {
+  workspaceId: string;
+  records: readonly Recording[];
+  onRequestErasure?: (recording: Recording) => void;
+  erasureDisabled?: boolean;
+};
 type Channels = 'all' | '1' | '2';
 const MAX_QUERY_LENGTH = 160;
 
@@ -9,7 +14,7 @@ function normalize(value: string): string {
   return value.normalize('NFC').toLowerCase();
 }
 
-function CurrentLibrary({ workspaceId, records }: Props) {
+function CurrentLibrary({ workspaceId, records, onRequestErasure, erasureDisabled }: Props) {
   const [query, setQuery] = useState('');
   const [channels, setChannels] = useState<Channels>('all');
   // Restrict even a stale/malformed caller-supplied list to the active workspace.
@@ -46,6 +51,9 @@ function CurrentLibrary({ workspaceId, records }: Props) {
     {visible.length ? <ul className="recording-list">{visible.map(item =>
       <li key={item.id}><strong>{item.title}</strong><span>{item.filename}</span>
         <span>{item.duration_seconds.toFixed(2)} s · {item.sample_rate.toLocaleString()} Hz · {item.channels === 1 ? 'Mono' : 'Stereo'}</span>
+        {onRequestErasure && <button type="button" className="secondary" disabled={erasureDisabled}
+          aria-label={'Request deletion of ' + item.title + ' (' + item.filename + ')'}
+          onClick={() => onRequestErasure(item)}>Request deletion</button>}
       </li>)}</ul> : <p>{library.length ? 'No recordings match these filters.' : 'No recordings yet.'}</p>}
   </section>;
 }
