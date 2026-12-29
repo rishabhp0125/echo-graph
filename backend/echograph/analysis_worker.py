@@ -1,7 +1,9 @@
-"""One bounded private analysis job; no hosting, browser or continuous loop."""
+"""One bounded private analysis job; no production wiring or continuous loop."""
 from enum import StrEnum
 
 from .audio_features import AudioFeatureError, extract_audio_and_pitch
+from .hosted_adapter import HostedReadStaging
+from .hosted_job_staging import LeasedHostedReadStaging
 from .job_contract import FailureCode
 from .private_storage import StorageError
 
@@ -15,6 +17,27 @@ class Outcome(StrEnum):
 
 
 def process_next(jobs, results, storage) -> Outcome:
+    """Process at most one job using trusted local private storage."""
+    return _process_next(jobs, results, lambda _lease: storage)
+
+
+def process_next_hosted(jobs, results, staging: HostedReadStaging) -> Outcome:
+    """Process at most one job using the existing fenced hosted read adapter.
+
+    Supply a single shared staging adapter with reserved private temporary
+    storage and trusted worker-only stores. This is an unwired component,
+    not a hosted runner, public route or permission to contact a provider.
+    Bind only to the exact lease claimed inside this invocation; no callers
+    supply IDs, tokens or authorization callbacks. Local/hosted paths share
+    pre-decode and atomic publication authorization, failures and cleanup.
+    """
+    if not isinstance(staging, HostedReadStaging):
+        return Outcome.UNAVAILABLE
+    return _process_next(jobs, results,
+                         lambda lease: LeasedHostedReadStaging(staging, results, lease))
+
+
+def _process_next(jobs, results, storage_for_lease) -> Outcome:
     """Use trusted worker-only stores; return only non-identifying outcomes.
 
     A database error may have an ambiguous transaction outcome. Do not mark
@@ -35,7 +58,7 @@ def process_next(jobs, results, storage) -> Outcome:
         if source is None:
             return fail(FailureCode.PROCESSING_FAILED, False)
         try:
-            with storage.stage_object(
+            with storage_for_lease(lease).stage_object(
                 source.object_key, expected_size=source.validation.size_bytes,
                 expected_sha256=source.validation.sha256_hex,
             ) as (directory, name):
