@@ -1,17 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
 import { RequestError } from './api';
-import type { Recording, Session } from './api';
+import type { GraphVersion, Recording, Session } from './api';
+import VersionGraph, {versionColumns} from './VersionGraph';
+import type {VersionSnapshot} from './VersionGraph';
 
 type Named = {id: string; name: string};
-type Version = {version_id: string; recording_id: string};
-type Snapshot = {versions: readonly Version[]; links: readonly {parent_id: string; child_id: string; state: 'manual'}[]};
 type GraphClient = {
   listProjects(session: Session, workspace: string, signal?: AbortSignal): Promise<readonly Named[]>;
   createProject(session: Session, workspace: string, name: string, signal?: AbortSignal): Promise<Named>;
   listIdeas(session: Session, workspace: string, project: string, signal?: AbortSignal): Promise<readonly Named[]>;
   createIdea(session: Session, workspace: string, project: string, name: string, signal?: AbortSignal): Promise<Named>;
-  getVersionGraph(session: Session, workspace: string, project: string, idea: string, signal?: AbortSignal): Promise<Snapshot>;
-  addVersion(session: Session, workspace: string, project: string, idea: string, recording: string, signal?: AbortSignal): Promise<Version>;
+  getVersionGraph(session: Session, workspace: string, project: string, idea: string, signal?: AbortSignal): Promise<VersionSnapshot>;
+  addVersion(session: Session, workspace: string, project: string, idea: string, recording: string, signal?: AbortSignal): Promise<GraphVersion>;
   linkVersions(session: Session, workspace: string, project: string, idea: string, parent: string, child: string, signal?: AbortSignal): Promise<void>;
 };
 type Props = {client: GraphClient; session: Session; workspaceId: string; records: readonly Recording[]; onExpired: () => void};
@@ -26,7 +26,7 @@ function ScopedGraph({client, session, workspaceId, records, onExpired}: Props) 
   const [project, setProject] = useState('');
   const [ideas, setIdeas] = useState<readonly Named[] | null>(null);
   const [idea, setIdea] = useState('');
-  const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
+  const [snapshot, setSnapshot] = useState<VersionSnapshot | null>(null);
   const [projectName, setProjectName] = useState('');
   const [ideaName, setIdeaName] = useState('');
   const [recordingId, setRecordingId] = useState('');
@@ -110,21 +110,23 @@ function ScopedGraph({client, session, workspaceId, records, onExpired}: Props) 
 
   // Never show raw identifiers for graph nodes that cannot be matched to the
   // current authorized library; no optimistic edges or inferred relationships.
-  const validGraph = snapshot && snapshot.versions.every(node => current.some(item => item.id === node.recording_id))
-    && snapshot.links.every(link => link.state === 'manual'
-      && snapshot.versions.some(node => node.version_id === link.parent_id)
-      && snapshot.versions.some(node => node.version_id === link.child_id)) ? snapshot : null;
-  const nodeLabel = (node: Version, index: number) => {
-    const record = current.find(item => item.id === node.recording_id);
-    return `Node ${index + 1}: ${record?.title ?? 'Unavailable'} — ${record?.filename ?? ''}`;
-  };
+  const recordsById = new Map(current.map(item => [item.id, item]));
+  const columns = snapshot && versionColumns(snapshot);
+  const unavailableRecordings = snapshot && columns && snapshot.versions.some(node => !recordsById.has(node.recording_id));
+  const validGraph = columns && !unavailableRecordings ? snapshot : null;
+  const linkedRecordings = new Map(validGraph?.versions.map(node => [node.version_id, recordsById.get(node.recording_id)!]));
+  const nodes = [...linkedRecordings.keys()].sort();
+  const nodeTexts = new Map(nodes.map((id, index) => {
+    const {title, filename} = linkedRecordings.get(id)!;
+    return [id, {number: index + 1, title, filename}];
+  }));
   const labelFor = (id: string) => {
-    const index = validGraph?.versions.findIndex(node => node.version_id === id) ?? -1;
-    return index < 0 ? 'Unavailable' : nodeLabel(validGraph!.versions[index], index);
+    const {number, title, filename} = nodeTexts.get(id)!;
+    return `Node ${number}: ${title} — ${filename}`;
   };
-  const available = validGraph ? current.filter(item => !validGraph.versions.some(node => node.recording_id === item.id)) : [];
-  const canLink = !!validGraph && parent !== child && validGraph.versions.some(node => node.version_id === parent)
-    && validGraph.versions.some(node => node.version_id === child)
+  const presentRecordings = new Set(validGraph?.versions.map(node => node.recording_id));
+  const available = validGraph ? current.filter(item => !presentRecordings.has(item.id)) : [];
+  const canLink = !!validGraph && parent !== child && nodeTexts.has(parent) && nodeTexts.has(child)
     && !validGraph.links.some(link => link.parent_id === parent && link.child_id === child);
 
   return <section aria-labelledby="manual-graph-heading">
@@ -152,13 +154,16 @@ function ScopedGraph({client, session, workspaceId, records, onExpired}: Props) 
       </form>
     </>}
     {idea && <button type="button" className="secondary" disabled={busy} onClick={() => selectIdea(idea)}>Refresh version graph</button>}
-    {snapshot && !validGraph && <p role="alert">Graph includes recordings unavailable in the current library. Refresh recordings before continuing.</p>}
+    {snapshot && !validGraph && <p role="alert">{unavailableRecordings
+      ? 'Graph includes recordings unavailable in the current library. Refresh recordings before continuing.'
+      : 'Graph structure is unavailable. Refresh the version graph to try again.'}</p>}
     {validGraph && <>
+      {nodes.length > 0 && <VersionGraph columns={columns!} links={validGraph.links} textFor={id => nodeTexts.get(id)!} />}
       <h4>Version nodes</h4>
-      {validGraph.versions.length ? <ul className="recording-list">{validGraph.versions.map((node, index) =>
-        <li key={node.version_id}>{nodeLabel(node, index)}</li>)}</ul> : <p>No versions yet.</p>}
+      {nodes.length ? <ul className="recording-list">{nodes.map(id =>
+        <li key={id}>{labelFor(id)}</li>)}</ul> : <p>No versions yet.</p>}
       <h4>Manual parent → child links</h4>
-      {validGraph.links.length ? <ul>{validGraph.links.map(link =>
+      {validGraph.links.length ? <ul className="version-graph-link-list">{validGraph.links.map(link =>
         <li key={link.parent_id + ':' + link.child_id}>{labelFor(link.parent_id)} → {labelFor(link.child_id)}</li>)}</ul> : <p>No manual links yet.</p>}
       <label>Recording for version<select disabled={busy} value={recordingId} onChange={event => setRecordingId(event.target.value)}>
         <option value="">Choose a recording</option>{available.map(item =>
@@ -167,12 +172,12 @@ function ScopedGraph({client, session, workspaceId, records, onExpired}: Props) 
       <button type="button" disabled={busy || !available.some(item => item.id === recordingId)}
         onClick={() => selectIdea(idea, {recording: recordingId})}>Add recording as version</button>
       <label>Parent version<select disabled={busy} value={parent} onChange={event => setParent(event.target.value)}>
-        <option value="">Choose parent</option>{validGraph.versions.map((node, index) =>
-          <option key={node.version_id} value={node.version_id}>{nodeLabel(node, index)}</option>)}
+        <option value="">Choose parent</option>{nodes.map(id =>
+          <option key={id} value={id}>{labelFor(id)}</option>)}
       </select></label>
       <label>Child version<select disabled={busy} value={child} onChange={event => setChild(event.target.value)}>
-        <option value="">Choose child</option>{validGraph.versions.map((node, index) =>
-          <option key={node.version_id} value={node.version_id}>{nodeLabel(node, index)}</option>)}
+        <option value="">Choose child</option>{nodes.map(id =>
+          <option key={id} value={id}>{labelFor(id)}</option>)}
       </select></label>
       <button type="button" disabled={busy || !canLink} onClick={() => selectIdea(idea, {parent, child})}>Create manual link</button>
     </>}

@@ -48,6 +48,68 @@ async function enterIdea() {
 afterEach(cleanup);
 
 describe('manual version history',()=>{
+  it('shows a deterministic branching graph with exact manual arrows and a readable link list',async()=>{
+    const third = {...record, id: 'recording-c', title: 'Recording C', filename: 'c.wav'};
+    const fourth = {...record, id: 'recording-d', title: 'Recording D', filename: 'd.wav'};
+    const lone = {...record, id: 'recording-e', title: 'Unlinked recording', filename: 'e.wav'};
+    const c = {version_id: 'c', recording_id: third.id};
+    const d = {version_id: 'd', recording_id: fourth.id};
+    const e = {version_id: 'e', recording_id: lone.id};
+    const manual = (parent_id: string, child_id: string) => ({parent_id, child_id, state: 'manual' as const});
+    const versions = [d, c, b, a, e];
+    const links = [manual(a.version_id, c.version_id), manual(a.version_id, b.version_id),
+      manual(b.version_id, d.version_id), manual(c.version_id, d.version_id), manual(a.version_id, d.version_id)];
+    const client = clientMock();
+    client.getVersionGraph.mockResolvedValueOnce({versions, links})
+      .mockResolvedValueOnce({versions: [...versions].reverse(), links: [...links].reverse()});
+    mount(client, [record, second, third, fourth, lone]);
+    await enterIdea();
+
+    const diagram = screen.getByRole('region',{name:'Version graph'});
+    expect(diagram.tabIndex).toBe(0);
+    const canvas = diagram.firstElementChild!;
+    expect(canvas.getAttribute('aria-hidden')).toBe('true');
+    const cards = [...canvas.querySelectorAll<HTMLElement>('.version-graph-card')];
+    const [root, unlinked, branchB, branchC, merge] = cards;
+    expect(cards.map(card => card.querySelector('strong')?.textContent)).toEqual([
+      'Recording A', 'Unlinked recording', 'Recording B', 'Recording C', 'Recording D',
+    ]);
+    expect(unlinked.style.left).toBe(root.style.left);
+    expect(branchB.style.left).toBe(branchC.style.left);
+    expect(branchB.style.top).not.toBe(branchC.style.top);
+    expect(parseInt(branchB.style.left)).toBeGreaterThan(parseInt(root.style.left));
+    expect(parseInt(merge.style.left)).toBeGreaterThan(parseInt(branchB.style.left));
+    expect(canvas.querySelectorAll('.version-graph-arrow')).toHaveLength(links.length);
+    expect(screen.getByText('Node 1: Recording A — a.wav → Node 3: Recording C — c.wav')).toBeTruthy();
+    expect(screen.getByText('Node 3: Recording C — c.wav → Node 4: Recording D — d.wav')).toBeTruthy();
+    expect(screen.queryByText(/→.*Unlinked recording|Unlinked recording.*→/)).toBeNull();
+    expect(client.linkVersions).not.toHaveBeenCalled();
+
+    const markup = canvas.innerHTML;
+    click('Refresh version graph');
+    expect(screen.queryByRole('region',{name:'Version graph'})).toBeNull();
+    const refreshed = await screen.findByRole('region',{name:'Version graph'});
+    expect(refreshed.firstElementChild?.innerHTML).toBe(markup);
+  });
+
+  it.each([
+    {label: 'a cycle', links: [
+      {parent_id:a.version_id,child_id:b.version_id,state:'manual'},
+      {parent_id:b.version_id,child_id:a.version_id,state:'manual'},
+    ]},
+    {label: 'an unrecognized endpoint', links: [{parent_id:a.version_id,child_id:'private-missing-id',state:'manual'}]},
+    {label: 'a suggested relationship', links: [{parent_id:a.version_id,child_id:b.version_id,state:'suggested'}]},
+  ])('withholds the graph and edits for $label',async({links})=>{
+    const client = clientMock();
+    client.getVersionGraph.mockResolvedValueOnce({...pair, links} as Snapshot);
+    mount(client);
+    await enterProject(); change('Graph idea',idea.id);
+    expect(await screen.findByRole('alert')).toHaveProperty('textContent','Graph structure is unavailable. Refresh the version graph to try again.');
+    expect(screen.queryByRole('region',{name:'Version graph'})).toBeNull();
+    expect(screen.queryByRole('button',{name:'Create manual link'})).toBeNull();
+    expect(screen.queryByText('private-missing-id')).toBeNull();
+  });
+
   it('loads only on explicit action, adds authorized recordings, and renders server-confirmed parent-child links',async()=>{
     const client = clientMock();
     client.getVersionGraph.mockResolvedValueOnce({versions:[a],links:[]})

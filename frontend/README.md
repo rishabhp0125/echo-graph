@@ -63,7 +63,12 @@ credentials in browser build inputs, Git, issue comments or logs.
 5. In **Manual version history**, load projects, create a project and idea,
    add recordings as versions, then select explicit parent and child versions
    and create a manual link. The server checks scope and cycles; the browser
-   refreshes authoritative data rather than assuming a write succeeded.
+   refreshes authoritative data rather than assuming a write succeeded. The version
+   graph displays the manual parent-to-child structure, including branches and
+   merges of references; the node and link lists remain the accessible exact
+   fallback. Placement represents dependency depth, not recording chronology,
+   musical similarity or automatic audio merging. Suggested relations and their
+   confirmation workflow are not yet available.
 6. With two analyzed recordings, select source and candidate in **Compare two
    recordings**. Observe the returned numerical spans, observation coverage and
    pitch error, or an honest abstention. Neither result establishes a complete
