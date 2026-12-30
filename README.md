@@ -25,6 +25,7 @@ The product is universal across musical styles, with additional support for Indi
 - [Acceptance criteria](docs/ACCEPTANCE.md)
 - [Development workflow](docs/WORKFLOW.md)
 - [Free hosting decision and deployment gate](docs/HOSTING_DECISION.md)
+- [Hosted readiness build, migration and approval runbook](docs/HOSTED_READINESS.md)
 - [Agent instructions](AGENTS.md)
 
 ## Backend development

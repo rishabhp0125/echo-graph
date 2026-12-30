@@ -197,11 +197,12 @@ def create_app(
     graph_store=None,
     deletion_store=None,
     membership_management: bool = False,
+    lifespan=None,
 ) -> FastAPI:
     """Create an app with trusted persistence and identity dependencies."""
     if deletion_store is not None and (recording_store is None or recording_storage is None):
         raise ValueError("Deletion requires recording dependencies")
-    app = FastAPI(title="EchoGraph API", debug=False)
+    app = FastAPI(title="EchoGraph API", debug=False, lifespan=lifespan)
     bearer = HTTPBearer(auto_error=False)
     budget = auth_budget if auth_budget is not None else RequestBudget(60, 2)
     app.add_middleware(WorkspaceBodyLimit)
