@@ -1,7 +1,7 @@
 """Opt-in, authenticated project/idea/version history boundary.
 
 GraphStore checks current authorization in the same database operation as each
-read or write. Only explicit manual links and append-only annotations are supported; no graph suggestions,
+read or write. Explicit manual links, append-only annotations and one mutable preferred take are supported; no graph suggestions,
 audio mutations, or production configuration are exposed here.
 """
 import asyncio
@@ -70,6 +70,11 @@ class AnnotationCreate(BaseModel):
 
 class AnnotationResponse(AnnotationCreate):
     id: UUID
+
+
+class PreferredTake(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version_id: UUID | None
 
 
 class VersionResponse(BaseModel):
@@ -304,3 +309,33 @@ def register_graph(app, store, principal):
             return item
         except Exception:
             raise _unavailable() from None
+
+
+    preferred = idea + "/preferred-take"
+
+    def preferred_response(row):
+        if row is None:
+            raise _denied()
+        try:
+            if not isinstance(row, dict) or "version_id" not in row:
+                raise ValueError("Invalid preference")
+            # Project only the current choice; no audit actor or storage fields.
+            return PreferredTake(version_id=row["version_id"])
+        except Exception:
+            raise _unavailable() from None
+
+    @app.get(preferred, response_model=PreferredTake)
+    def get_preferred_take(workspace_id: UUID, project_id: UUID, idea_id: UUID,
+                           identity: Annotated[UUID, Depends(principal)]):
+        return preferred_response(_call(store.get_preferred_take, identity,
+                                        VersionScope(workspace_id, project_id, idea_id)))
+
+    @app.post(preferred, response_model=PreferredTake)
+    def set_preferred_take(workspace_id: UUID, project_id: UUID, idea_id: UUID,
+                           body: PreferredTake, identity: Annotated[UUID, Depends(principal)]):
+        result = preferred_response(_call(store.set_preferred_take, identity,
+                                          VersionScope(workspace_id, project_id, idea_id),
+                                          body.version_id))
+        if result.version_id != body.version_id:
+            raise _unavailable()
+        return result

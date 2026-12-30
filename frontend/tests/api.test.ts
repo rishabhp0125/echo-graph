@@ -400,6 +400,39 @@ describe('private graph HTTP boundary', () => {
     await expect(client.listProjects(session,workspace.id)).rejects.toMatchObject({code:'forbidden'});
     expect(send).toHaveBeenCalledTimes(1);
   });
+  it('reads, sets and clears a preferred take using only the scoped version ID', async () => {
+    const path = `http://localhost:8000/api/workspaces/${workspace.id}/projects/${project}/ideas/${idea}/preferred-take`;
+    const controller = new AbortController();
+    const get = mockSend({version_id: a});
+    expect(await makeClient(config, get, now).getPreferredTake(session, workspace.id, project, idea, controller.signal))
+      .toEqual({version_id: a});
+    expect(get).toHaveBeenCalledWith(path, expect.objectContaining({method: 'GET', cache: 'no-store', signal: expect.any(AbortSignal),
+      headers: expect.objectContaining({Authorization: 'Bearer ' + session.accessToken})}));
+    expect(get.mock.calls[0][1]?.body).toBeUndefined();
+    for (const version_id of [a, null]) {
+      const post = mockSend({version_id});
+      expect(await makeClient(config, post, now).setPreferredTake(session, workspace.id, project, idea, version_id,
+        controller.signal)).toEqual({version_id});
+      expect(post).toHaveBeenCalledWith(path, expect.objectContaining({method: 'POST', cache: 'no-store',
+        signal: expect.any(AbortSignal), body: JSON.stringify({version_id}), headers: expect.objectContaining({
+          Authorization: 'Bearer ' + session.accessToken, 'Content-Type': 'application/json'})}));
+    }
+    controller.abort();
+    expect(get.mock.calls[0][1]?.signal?.aborted).toBe(true);
+  });
+  it('fails closed for invalid preferred-take inputs, responses or confirmations', async () => {
+    const send = mockSend({version_id: a});
+    const client = makeClient(config, send, now);
+    await expect(client.getPreferredTake(session, workspace.id, project, '../other')).rejects.toMatchObject({code: 'invalid'});
+    await expect(client.setPreferredTake(session, workspace.id, project, idea, 'invalid')).rejects.toMatchObject({code: 'invalid'});
+    expect(send).not.toHaveBeenCalled();
+    for (const body of [{}, {version_id: 'invalid'}, {version_id: a, private: 'redacted'}, null]) {
+      await expect(makeClient(config, mockSend(body), now).getPreferredTake(session, workspace.id, project, idea))
+        .rejects.toMatchObject({code: 'unavailable'});
+    }
+    await expect(client.setPreferredTake(session, workspace.id, project, idea, b)).rejects.toMatchObject({code: 'unavailable'});
+    await expect(client.setPreferredTake(session, workspace.id, project, idea, null)).rejects.toMatchObject({code: 'unavailable'});
+  });
   it('rejects cross-recording add response and duplicate named resources', async () => {
     await expect(makeClient(config,mockSend({version_id:a,recording_id:rb},201),now)
       .addVersion(session,workspace.id,project,idea,ra)).rejects.toMatchObject({code:'unavailable'});

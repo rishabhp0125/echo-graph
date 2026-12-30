@@ -205,7 +205,7 @@ function Recordings({ client, session, workspace, onExpired }: {
     {panelsReady && records.length > 0 && <SearchPanel key={"search:" + refresh} client={client} session={session}
       workspaceId={workspace.id} records={records} onExpired={onExpired} />}
     {panelsReady && !error && <GraphPanel key={"graph:" + refresh} client={client} session={session}
-      workspaceId={workspace.id} records={records} onExpired={onExpired} />}
+      workspaceId={workspace.id} workspaceRole={workspace.role} records={records} onExpired={onExpired} />}
     {panelsReady && records.length > 1 && <ComparisonPanel key={"comparison:" + refresh} client={client} session={session}
       workspaceId={workspace.id} records={records} onExpired={onExpired} />}
   </section>;
