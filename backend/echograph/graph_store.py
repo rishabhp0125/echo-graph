@@ -143,3 +143,25 @@ class GraphStore:
         if not accepted:
             return None
         return {"id": key, "previous_id": previous_id, "at_ms": at_ms, "kind": kind, "text": body}
+
+    def get_preferred_take(self, principal: UUID, scope: VersionScope) -> dict | None:
+        """Read the current choice or distinguish an authorized empty preference from denial."""
+        row = self._read("SELECT echograph.graph_get_preferred_take(:p,:w,:j,:i)",
+                         self._scope(principal, scope))
+        if row is None:
+            return None
+        version = row["version_id"]
+        return {"version_id": UUID(version) if version is not None else None}
+
+    def set_preferred_take(self, principal: UUID, scope: VersionScope,
+                           version_id: UUID | None) -> dict | None:
+        """Set or clear only the scoped preference; preserve all source/version history."""
+        values = self._scope(principal, scope)
+        if version_id is not None:
+            _ids(version_id)
+        if not self._write(
+            "SELECT echograph.graph_set_preferred_take(:p,:w,:j,:i,:v)",
+            {**values, "v": version_id},
+        ):
+            return None
+        return {"version_id": version_id}

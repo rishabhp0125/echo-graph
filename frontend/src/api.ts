@@ -4,6 +4,7 @@ export type NamedGraphResource = {id: string; name: string};
 export type GraphVersion = {version_id: string; recording_id: string};
 export type GraphLink = {parent_id: string; child_id: string; state: 'manual'};
 export type GraphSnapshot = {versions: GraphVersion[]; links: GraphLink[]};
+type PreferredTake = Readonly<{version_id: string | null}>;
 export const MAX_VERSION_ANNOTATIONS = 64;
 const MAX_ANNOTATION_MS = 300_000;
 export type AnnotationDraft = Readonly<{
@@ -208,6 +209,13 @@ function graphVersion(value: unknown): GraphVersion {
       typeof value.version_id !== 'string' || !uuid.test(value.version_id) ||
       typeof value.recording_id !== 'string' || !uuid.test(value.recording_id)) unavailable();
   return {version_id: value.version_id, recording_id: value.recording_id};
+}
+function preferredTake(value: unknown): PreferredTake {
+  if (!record(value) || !exactKeys(value, ['version_id']) ||
+      (value.version_id !== null && (typeof value.version_id !== 'string' || !uuid.test(value.version_id)))) {
+    unavailable();
+  }
+  return {version_id: value.version_id};
 }
 function graphSnapshot(value: unknown): GraphSnapshot {
   if (!record(value) || !exactKeys(value, ['versions', 'links']) ||
@@ -441,6 +449,19 @@ export function makeClient(config: Config, send = fetch, now = Date.now) {
     },
     async getVersionGraph(session: Session, workspaceId: string, projectId: string, ideaId: string, signal?: AbortSignal) {
       return graphSnapshot(await json(await graphRequest(session,projectPath(workspaceId,projectId,ideaId)+'/versions',signal)));
+    },
+    async getPreferredTake(session: Session, workspaceId: string, projectId: string, ideaId: string,
+                           signal?: AbortSignal): Promise<PreferredTake> {
+      const path = projectPath(workspaceId, projectId, ideaId) + '/preferred-take';
+      return preferredTake(await json(await graphRequest(session, path, signal)));
+    },
+    async setPreferredTake(session: Session, workspaceId: string, projectId: string, ideaId: string,
+                           versionId: string | null, signal?: AbortSignal): Promise<PreferredTake> {
+      const path = projectPath(workspaceId, projectId, ideaId) + '/preferred-take';
+      const body = {version_id: versionId === null ? null : validWorkspaceId(versionId).toLowerCase()};
+      const result = preferredTake(await json(await graphRequest(session, path, signal, body)));
+      if ((result.version_id?.toLowerCase() ?? null) !== body.version_id) unavailable();
+      return result;
     },
     async addVersion(session: Session, workspaceId: string, projectId: string, ideaId: string, recordingId: string, signal?: AbortSignal) {
       const version = graphVersion(await json(await graphRequest(session,projectPath(workspaceId,projectId,ideaId)+'/versions',signal,{recording_id:validWorkspaceId(recordingId)},201)));

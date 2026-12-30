@@ -3,7 +3,7 @@ import {act, cleanup, fireEvent, render, screen, waitFor} from '@testing-library
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import GraphPanel from '../src/GraphPanel';
 import {RequestError} from '../src/api';
-import type {Recording, Session} from '../src/api';
+import type {Recording, Session, Workspace} from '../src/api';
 
 const workspaceId = 'd2719daf-bc2f-49cf-b40c-bd2d4fef7504';
 const outsideWorkspace = '2d229f11-ff05-4444-95b5-9ff6453db123';
@@ -16,6 +16,7 @@ const second = {...record, id: '6719daf0-bc2f-49cf-b40c-bd2d4fef7504', title: 'R
 const outside = {...record, id: 'f719daf0-bc2f-49cf-b40c-bd2d4fef7504', workspace_id: outsideWorkspace, title: 'Outside private scope'};
 const project = {id: '6c719daf-bc2f-49cf-b40c-bd2d4fef7504', name: 'Project one'};
 const idea = {id: '7c719daf-bc2f-49cf-b40c-bd2d4fef7504', name: 'Idea one'};
+const otherIdea = {id: outside.id, name: 'Idea two'};
 const a = {version_id: '8c719daf-bc2f-49cf-b40c-bd2d4fef7504', recording_id: record.id};
 const b = {version_id: '9c719daf-bc2f-49cf-b40c-bd2d4fef7504', recording_id: second.id};
 type Snapshot = {versions: typeof a[]; links: {parent_id: string; child_id: string; state: 'manual'}[]};
@@ -27,15 +28,20 @@ function clientMock() {
     listIdeas: vi.fn(async (_s: Session, _w: string, _p: string, _signal?: AbortSignal) => [idea]),
     createIdea: vi.fn(async (_s: Session, _w: string, _p: string, name: string, _signal?: AbortSignal) => ({...idea,name})),
     getVersionGraph: vi.fn(async (_s: Session, _w: string, _p: string, _i: string, _signal?: AbortSignal): Promise<Snapshot> => ({versions: [a],links: []})),
+    getPreferredTake: vi.fn(async (_s: Session, _w: string, _p: string, _i: string, _signal?: AbortSignal):
+      Promise<{version_id: string | null}> => ({version_id: null})),
+    setPreferredTake: vi.fn(async (_s: Session, _w: string, _p: string, _i: string, version_id: string | null,
+      _signal?: AbortSignal) => ({version_id})),
     addVersion: vi.fn(async (_s: Session, _w: string, _p: string, _i: string, _r: string, _signal?: AbortSignal) => b),
     linkVersions: vi.fn(async (_s: Session, _w: string, _p: string, _i: string, _parent: string, _child: string, _signal?: AbortSignal) => {}),
     listAnnotations: vi.fn(async () => []),
     appendAnnotation: vi.fn(async () => {throw new Error('Unexpected annotation write');}),
   };
 }
-function mount(client = clientMock(), records = [record,second,outside]) {
+function mount(client = clientMock(), records = [record,second,outside], workspaceRole?: Workspace['role']) {
   const onExpired = vi.fn();
-  return {client,onExpired,...render(<GraphPanel client={client} session={session} workspaceId={workspaceId} records={records} onExpired={onExpired}/>)};
+  return {client,onExpired,...render(<GraphPanel client={client} session={session} workspaceId={workspaceId}
+    workspaceRole={workspaceRole} records={records} onExpired={onExpired}/>)};
 }
 const click = (name: string) => fireEvent.click(screen.getByRole('button',{name}));
 const change = (label: string,value: string) => fireEvent.change(screen.getByLabelText(label),{target:{value}});
@@ -185,5 +191,97 @@ describe('manual version history',()=>{
     const {onExpired}=mount(client); click('Load projects');
     await waitFor(()=>expect(onExpired).toHaveBeenCalledTimes(1));
     expect(screen.queryByLabelText('Graph project')).toBeNull();
+  });
+});
+
+describe('preferred take', () => {
+  const currentA = 'Current preferred take: Node 1: Recording A — a.wav';
+  const currentB = 'Current preferred take: Node 2: Recording B — b.wav';
+
+  it('loads, chooses and clears a take only through explicit actions and confirmed responses', async () => {
+    const client = clientMock();
+    client.getVersionGraph.mockResolvedValue(pair);
+    client.getPreferredTake.mockResolvedValueOnce({version_id: a.version_id});
+    let finish!: (value: {version_id: string}) => void;
+    client.setPreferredTake.mockImplementationOnce(() => new Promise(resolve => {finish = resolve;}));
+    mount(client);
+    await enterIdea();
+    expect(client.getPreferredTake).not.toHaveBeenCalled();
+    click('Load preferred take');
+    expect(await screen.findByText(currentA)).toBeTruthy();
+    expect(client.getPreferredTake).toHaveBeenCalledWith(session, workspaceId, project.id, idea.id, expect.any(AbortSignal));
+    expect(screen.queryByRole('option', {name: /Outside private scope/})).toBeNull();
+    change('Version for preferred take', b.version_id);
+    expect(client.setPreferredTake).not.toHaveBeenCalled();
+    click('Set preferred take'); click('Set preferred take');
+    expect(client.setPreferredTake).toHaveBeenCalledTimes(1);
+    expect(client.setPreferredTake).toHaveBeenCalledWith(session, workspaceId, project.id, idea.id, b.version_id,
+      expect.any(AbortSignal));
+    expect(screen.getByText(currentA)).toBeTruthy();
+    expect(screen.queryByText(currentB)).toBeNull();
+    await act(async () => finish({version_id: b.version_id}));
+    expect(screen.getByText(currentB)).toBeTruthy();
+    click('Clear preferred take');
+    expect(await screen.findByText('No preferred take selected.')).toBeTruthy();
+    expect(client.setPreferredTake).toHaveBeenLastCalledWith(session, workspaceId, project.id, idea.id, null,
+      expect.any(AbortSignal));
+    expect(client.getVersionGraph).toHaveBeenCalledTimes(1);
+    expect(client.addVersion).not.toHaveBeenCalled();
+    expect(client.linkVersions).not.toHaveBeenCalled();
+    expect(client.appendAnnotation).not.toHaveBeenCalled();
+  });
+
+  it.each(['viewer', 'contributor'] as const)('allows a %s to read the current take', async role => {
+    const client = clientMock();
+    client.getPreferredTake.mockResolvedValue({version_id: a.version_id});
+    mount(client, [record], role);
+    await enterIdea(); click('Load preferred take');
+    expect(await screen.findByText(currentA)).toBeTruthy();
+    expect(screen.queryByRole('button', {name: 'Set preferred take'})).toBeNull();
+    expect(screen.queryByRole('button', {name: 'Clear preferred take'})).toBeNull();
+    expect(client.setPreferredTake).not.toHaveBeenCalled();
+  });
+
+  it('withholds out-of-graph responses and requires a manual reload after a denied write', async () => {
+    const client = clientMock();
+    client.getPreferredTake.mockResolvedValueOnce({version_id: b.version_id})
+      .mockResolvedValueOnce({version_id: a.version_id});
+    client.setPreferredTake.mockRejectedValueOnce(new RequestError('forbidden'));
+    mount(client, [record, second], 'editor');
+    await enterIdea(); click('Load preferred take');
+    expect(await screen.findByRole('alert')).toHaveProperty('textContent',
+      'The preferred take is unavailable in this graph. Refresh the version graph before loading it again.');
+    expect(screen.queryByText(b.version_id)).toBeNull();
+    expect(screen.queryByRole('button', {name: 'Clear preferred take'})).toBeNull();
+    click('Reload preferred take');
+    expect(await screen.findByText(currentA)).toBeTruthy();
+    click('Clear preferred take');
+    expect(await screen.findByRole('alert')).toHaveProperty('textContent',
+      'The preferred take or requested action is unavailable for this idea. Reload the preferred take to continue.');
+    expect(screen.queryByText(currentA)).toBeNull();
+    expect(screen.queryByRole('button', {name: 'Clear preferred take'})).toBeNull();
+    expect(client.getPreferredTake).toHaveBeenCalledTimes(2);
+    expect(client.setPreferredTake).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('heading', {name: 'Time-aligned notes and milestones'})).toBeTruthy();
+  });
+
+  it.each(['idea', 'library', 'workspace'] as const)('ignores an aborted write after changing the %s', async scope => {
+    const client = clientMock();
+    client.listIdeas.mockResolvedValue([idea, otherIdea]);
+    let finish!: (value: {version_id: string}) => void;
+    client.setPreferredTake.mockImplementationOnce(() => new Promise(resolve => {finish = resolve;}));
+    const {rerender, onExpired} = mount(client);
+    await enterIdea(); click('Load preferred take');
+    await screen.findByText('No preferred take selected.');
+    change('Version for preferred take', a.version_id); click('Set preferred take');
+    const signal = client.setPreferredTake.mock.calls[0][5]!;
+    if (scope === 'idea') change('Graph idea', otherIdea.id);
+    else rerender(<GraphPanel client={client} session={session} workspaceId={scope === 'workspace' ? outsideWorkspace : workspaceId}
+      records={[record, second]} onExpired={onExpired} />);
+    expect(signal.aborted).toBe(true);
+    await act(async () => finish({version_id: a.version_id}));
+    expect(screen.queryByText(currentA)).toBeNull();
+    expect(screen.queryByRole('button', {name: 'Set preferred take'})).toBeNull();
+    expect(client.getPreferredTake).toHaveBeenCalledTimes(1);
   });
 });

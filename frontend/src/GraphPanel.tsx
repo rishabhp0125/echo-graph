@@ -1,13 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
 import { RequestError } from './api';
-import type { GraphVersion, Recording, Session } from './api';
+import type { GraphVersion, Recording, Session, Workspace } from './api';
 import AnnotationPanel from './AnnotationPanel';
 import type { AnnotationClient } from './AnnotationPanel';
+import PreferredTakePanel from './PreferredTakePanel';
+import type { PreferredTakeClient } from './PreferredTakePanel';
 import VersionGraph, {versionColumns} from './VersionGraph';
 import type {VersionSnapshot} from './VersionGraph';
 
 type Named = {id: string; name: string};
-type GraphClient = AnnotationClient & {
+type GraphClient = AnnotationClient & PreferredTakeClient & {
   listProjects(session: Session, workspace: string, signal?: AbortSignal): Promise<readonly Named[]>;
   createProject(session: Session, workspace: string, name: string, signal?: AbortSignal): Promise<Named>;
   listIdeas(session: Session, workspace: string, project: string, signal?: AbortSignal): Promise<readonly Named[]>;
@@ -16,14 +18,15 @@ type GraphClient = AnnotationClient & {
   addVersion(session: Session, workspace: string, project: string, idea: string, recording: string, signal?: AbortSignal): Promise<GraphVersion>;
   linkVersions(session: Session, workspace: string, project: string, idea: string, parent: string, child: string, signal?: AbortSignal): Promise<void>;
 };
-type Props = {client: GraphClient; session: Session; workspaceId: string; records: readonly Recording[]; onExpired: () => void};
+type Props = {client: GraphClient; session: Session; workspaceId: string; workspaceRole?: Workspace['role'];
+  records: readonly Recording[]; onExpired: () => void};
 
 function nameInput(value: string) {
   const name = value.trim();
   return !!name && [...name].length <= 120 && !name.includes('\0');
 }
 
-function ScopedGraph({client, session, workspaceId, records, onExpired}: Props) {
+function ScopedGraph({client, session, workspaceId, workspaceRole, records, onExpired}: Props) {
   const [projects, setProjects] = useState<readonly Named[] | null>(null);
   const [project, setProject] = useState('');
   const [ideas, setIdeas] = useState<readonly Named[] | null>(null);
@@ -37,6 +40,8 @@ function ScopedGraph({client, session, workspaceId, records, onExpired}: Props) 
   const [annotationSelection, setAnnotationSelection] = useState<{id: string; library: readonly Recording[]} | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [library, setLibrary] = useState(() => ({records, generation: 0}));
+  if (library.records !== records) setLibrary({records, generation: library.generation + 1});
   const active = useRef<AbortController | null>(null);
   const current = records.filter(item => item.workspace_id === workspaceId);
   const clearGraph = () => {setSnapshot(null); setRecordingId(''); setParent(''); setChild(''); setAnnotationSelection(null);};
@@ -133,6 +138,8 @@ function ScopedGraph({client, session, workspaceId, records, onExpired}: Props) 
   const available = validGraph ? current.filter(item => !presentRecordings.has(item.id)) : [];
   const canLink = !!validGraph && parent !== child && nodeTexts.has(parent) && nodeTexts.has(child)
     && !validGraph.links.some(link => link.parent_id === parent && link.child_id === child);
+  // Older workspace responses omit the role. The API still authorizes each write.
+  const canEditPreferredTake = workspaceRole !== 'viewer' && workspaceRole !== 'contributor';
 
   return <section aria-labelledby="manual-graph-heading">
     <h3 id="manual-graph-heading">Manual version history</h3>
@@ -167,6 +174,9 @@ function ScopedGraph({client, session, workspaceId, records, onExpired}: Props) 
       <h4>Version nodes</h4>
       {nodes.length ? <ul className="recording-list">{nodes.map(id =>
         <li key={id}>{labelFor(id)}</li>)}</ul> : <p>No versions yet.</p>}
+      <PreferredTakePanel key={`${library.generation}:${workspaceRole}`} client={client} session={session}
+        workspaceId={workspaceId} projectId={project} ideaId={idea} versionIds={nodes} labelFor={labelFor}
+        canEdit={canEditPreferredTake} onExpired={onExpired} />
       <h4>Manual parent → child links</h4>
       {validGraph.links.length ? <ul className="version-graph-link-list">{validGraph.links.map(link =>
         <li key={link.parent_id + ':' + link.child_id}>{labelFor(link.parent_id)} → {labelFor(link.child_id)}</li>)}</ul> : <p>No manual links yet.</p>}
