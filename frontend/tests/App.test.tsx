@@ -34,6 +34,8 @@ function mockedClient() {
     getVersionGraph: vi.fn(async () => ({versions:[],links:[]})),
     addVersion: vi.fn(async () => ({version_id:workspace.id,recording_id:recording.id})),
     linkVersions: vi.fn(async () => {}),
+    listAnnotations: vi.fn(async () => []),
+    appendAnnotation: vi.fn(async () => { throw new RequestError('unavailable'); }),
     compareRecordings: vi.fn(async () => { throw new RequestError('unavailable'); }),
     indexRecording: vi.fn(async (_session: Session, _workspaceId: string, _recordingId: string, _signal?: AbortSignal): Promise<void> => {}),
     searchRecording: vi.fn(async (_session: Session, _workspaceId: string, _recordingId: string, _options: SearchOptions, _signal?: AbortSignal): Promise<SearchResult> => searchResult),

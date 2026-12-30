@@ -1,7 +1,7 @@
 """Opt-in, authenticated project/idea/version history boundary.
 
 GraphStore checks current authorization in the same database operation as each
-read or write. Only explicit manual links are supported; no graph suggestions,
+read or write. Only explicit manual links and append-only annotations are supported; no graph suggestions,
 audio mutations, or production configuration are exposed here.
 """
 import asyncio
@@ -16,6 +16,7 @@ from .version_graph import LinkState, MAX_LINKS, MAX_VERSIONS, VersionGraph, Ver
 
 MAX_PROJECTS = 32  # migration 008 workspace cap
 MAX_IDEAS = 128  # migration 008 workspace cap
+MAX_ANNOTATIONS = 64  # migration 009 version cap
 
 Name = Annotated[str, StringConstraints(strict=True, strip_whitespace=True,
                                         min_length=1, max_length=120)]
@@ -47,6 +48,28 @@ class ManualLinkCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     parent_id: UUID
     child_id: UUID
+
+
+class AnnotationCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    previous_id: UUID | None
+    at_ms: Annotated[int, Field(strict=True, ge=0, le=300000)]
+    kind: Literal["note", "milestone"]
+    text: Annotated[str, StringConstraints(strict=True, min_length=1, max_length=500)]
+
+    @field_validator("text", mode="before")
+    @classmethod
+    def valid_text(cls, value):
+        if not isinstance(value, str) or any(
+            ord(ch) < 32 or 127 <= ord(ch) <= 159 or 0xD800 <= ord(ch) <= 0xDFFF
+            for ch in value
+        ):
+            raise ValueError("Invalid annotation")
+        return value.strip()
+
+
+class AnnotationResponse(AnnotationCreate):
+    id: UUID
 
 
 class VersionResponse(BaseModel):
@@ -127,9 +150,9 @@ def _unavailable():
     return HTTPException(503, "Graph service unavailable")
 
 
-def _call(operation, *args):
+def _call(operation, *args, **kwargs):
     try:
-        return operation(*args)
+        return operation(*args, **kwargs)
     except Exception:
         raise _unavailable() from None
 
@@ -151,6 +174,42 @@ def _created(key, name):
         raise _denied()
     try:
         return NamedResource(id=key, name=name)
+    except Exception:
+        raise _unavailable() from None
+
+
+def _annotation(row):
+    # Project exact public fields, not internal actor IDs or DB metadata.
+    if not isinstance(row, dict):
+        raise ValueError("Invalid annotation row")
+    fields = {key: row[key] for key in ("id", "previous_id", "at_ms", "kind", "text")}
+    response = AnnotationResponse.model_validate(fields)
+    if fields["text"] != response.text or response.id == response.previous_id:
+        raise ValueError("Invalid annotation row")
+    return response
+
+
+def _annotation_history(rows):
+    if rows is None:
+        raise _denied()
+    if not isinstance(rows, list) or len(rows) > MAX_ANNOTATIONS:
+        raise _unavailable()
+    try:
+        seen = {}
+        revised = set()
+        result = []
+        for row in rows:
+            item = _annotation(row)
+            if item.id in seen or (item.previous_id is not None and (
+                item.previous_id not in seen or item.previous_id in revised
+                or seen[item.previous_id] != item.kind
+            )):
+                raise ValueError("Invalid annotation history")
+            if item.previous_id is not None:
+                revised.add(item.previous_id)
+            seen[item.id] = item.kind
+            result.append(item)
+        return result
     except Exception:
         raise _unavailable() from None
 
@@ -221,3 +280,27 @@ def register_graph(app, store, principal):
                  body.parent_id, body.child_id) is not True:
             raise _denied()
         return Response(status_code=204)
+
+
+    annotations = idea + "/versions/{version_id}/annotations"
+
+    @app.get(annotations, response_model=Annotated[list[AnnotationResponse], Field(max_length=MAX_ANNOTATIONS)])
+    def list_annotations(workspace_id: UUID, project_id: UUID, idea_id: UUID, version_id: UUID,
+                         identity: Annotated[UUID, Depends(principal)]):
+        return _annotation_history(_call(store.list_annotations, identity,
+                                         VersionScope(workspace_id, project_id, idea_id), version_id))
+
+    @app.post(annotations, status_code=201, response_model=AnnotationResponse)
+    def add_annotation(workspace_id: UUID, project_id: UUID, idea_id: UUID, version_id: UUID,
+                       body: AnnotationCreate, identity: Annotated[UUID, Depends(principal)]):
+        row = _call(store.add_annotation, identity, VersionScope(workspace_id, project_id, idea_id),
+                    version_id, **body.model_dump())
+        if row is None:
+            raise _denied()
+        try:
+            item = _annotation(row)
+            if item.model_dump(exclude={"id"}) != body.model_dump():
+                raise ValueError("Invalid annotation response")
+            return item
+        except Exception:
+            raise _unavailable() from None

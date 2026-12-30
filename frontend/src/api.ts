@@ -4,6 +4,12 @@ export type NamedGraphResource = {id: string; name: string};
 export type GraphVersion = {version_id: string; recording_id: string};
 export type GraphLink = {parent_id: string; child_id: string; state: 'manual'};
 export type GraphSnapshot = {versions: GraphVersion[]; links: GraphLink[]};
+export const MAX_VERSION_ANNOTATIONS = 64;
+const MAX_ANNOTATION_MS = 300_000;
+export type AnnotationDraft = Readonly<{
+  previous_id: string | null; at_ms: number; kind: 'note' | 'milestone'; text: string;
+}>;
+export type VersionAnnotation = AnnotationDraft & Readonly<{id: string}>;
 type WorkspaceRole = 'owner' | 'editor' | 'contributor' | 'viewer' | 'unknown';
 export type Workspace = Readonly<{ id: string; name: string; role?: WorkspaceRole }>;
 export type Recording = Readonly<{
@@ -241,6 +247,43 @@ function graphName(value: string): string {
   if (!trimmed || [...trimmed].length > 120 || trimmed.includes('\0')) throw new RequestError('invalid');
   return trimmed;
 }
+export function validAnnotationText(text: string): boolean {
+  const trimmed = text.trim();
+  return trimmed.length > 0 && [...trimmed].length <= 500 && !/[\x00-\x1f\x7f-\x9f]/u.test(text);
+}
+function annotationFields(value: Record<string, unknown>, keys: string[]): value is AnnotationDraft {
+  return exactKeys(value, keys) &&
+    (value.previous_id === null || (typeof value.previous_id === 'string' && uuid.test(value.previous_id))) &&
+    typeof value.at_ms === 'number' && Number.isSafeInteger(value.at_ms) &&
+    value.at_ms >= 0 && value.at_ms <= MAX_ANNOTATION_MS &&
+    (value.kind === 'note' || value.kind === 'milestone') &&
+    typeof value.text === 'string' && validAnnotationText(value.text);
+}
+function versionAnnotation(value: unknown): VersionAnnotation {
+  if (!record(value) || typeof value.id !== 'string' || !uuid.test(value.id)) unavailable();
+  const id = value.id.toLowerCase();
+  if (!annotationFields(value, ['id', 'previous_id', 'at_ms', 'kind', 'text']) ||
+      value.text !== value.text.trim()) unavailable();
+  const previous_id = value.previous_id?.toLowerCase() ?? null;
+  if (id === previous_id) unavailable();
+  return {id, previous_id, at_ms: value.at_ms, kind: value.kind, text: value.text};
+}
+function annotationList(value: unknown): VersionAnnotation[] {
+  if (!Array.isArray(value) || value.length > MAX_VERSION_ANNOTATIONS) unavailable();
+  const history = new Map<string, VersionAnnotation['kind']>();
+  const superseded = new Set<string>();
+  return value.map(item => {
+    const annotation = versionAnnotation(item);
+    const {id, previous_id, kind} = annotation;
+    if (history.has(id)) unavailable();
+    if (previous_id !== null) {
+      if (history.get(previous_id) !== kind || superseded.has(previous_id)) unavailable();
+      superseded.add(previous_id);
+    }
+    history.set(id, kind);
+    return annotation;
+  });
+}
 function analysisJob(value: unknown, workspaceId: string, recordingId: string): AnalysisJob {
   if (!record(value) || !exactKeys(value, ['id', 'workspace_id', 'recording_id', 'status',
       'attempts', 'failure_code', 'created_at', 'updated_at']) ||
@@ -369,6 +412,9 @@ export function makeClient(config: Config, send = fetch, now = Date.now) {
     return p === undefined ? path : path + '/' + validWorkspaceId(p) + '/ideas' +
       (i === undefined ? '' : '/' + validWorkspaceId(i));
   }
+  function annotationPath(workspace: string, project: string, idea: string, version: string): string {
+    return projectPath(workspace, project, idea) + '/versions/' + validWorkspaceId(version) + '/annotations';
+  }
   async function graphRequest(session: Session, path: string, signal?: AbortSignal, body?: object, code = 200): Promise<Response> {
     const response = await request(config.apiOrigin + path, {
       method: body === undefined ? 'GET' : 'POST',
@@ -405,6 +451,24 @@ export function makeClient(config: Config, send = fetch, now = Date.now) {
       if (parentId.toLowerCase() === childId.toLowerCase()) throw new RequestError('invalid');
       await graphRequest(session,projectPath(workspaceId,projectId,ideaId)+'/links',signal,
         {parent_id:validWorkspaceId(parentId),child_id:validWorkspaceId(childId)},204);
+    },
+    async listAnnotations(session: Session, workspaceId: string, projectId: string, ideaId: string,
+                          versionId: string, signal?: AbortSignal): Promise<VersionAnnotation[]> {
+      const path = annotationPath(workspaceId, projectId, ideaId, versionId);
+      return annotationList(await json(await graphRequest(session, path, signal)));
+    },
+    async appendAnnotation(session: Session, workspaceId: string, projectId: string, ideaId: string,
+                           versionId: string, draft: AnnotationDraft, signal?: AbortSignal): Promise<VersionAnnotation> {
+      const path = annotationPath(workspaceId, projectId, ideaId, versionId);
+      if (!record(draft) || !annotationFields(draft, ['previous_id', 'at_ms', 'kind', 'text'])) {
+        throw new RequestError('invalid');
+      }
+      const body = {previous_id: draft.previous_id?.toLowerCase() ?? null, at_ms: draft.at_ms,
+        kind: draft.kind, text: draft.text.trim()};
+      const result = versionAnnotation(await json(await graphRequest(session, path, signal, body, 201)));
+      if (result.previous_id !== body.previous_id || result.at_ms !== body.at_ms ||
+          result.kind !== body.kind || result.text !== body.text) unavailable();
+      return result;
     },
     async compareRecordings(session: Session, workspaceId: string, sourceId: string, candidateId: string, signal?: AbortSignal): Promise<ComparisonResult> {
       if (sourceId.toLowerCase() === candidateId.toLowerCase()) throw new RequestError('invalid');
