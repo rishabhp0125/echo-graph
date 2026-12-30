@@ -196,6 +196,7 @@ def create_app(
     retrieval_vector_store=None,
     graph_store=None,
     deletion_store=None,
+    membership_management: bool = False,
 ) -> FastAPI:
     """Create an app with trusted persistence and identity dependencies."""
     if deletion_store is not None and (recording_store is None or recording_storage is None):
@@ -207,6 +208,9 @@ def create_app(
     if graph_store is not None:
         from .graph_api import GraphBodyLimit
         app.add_middleware(GraphBodyLimit)
+    if membership_management:
+        from .membership_api import MembershipBodyLimit
+        app.add_middleware(MembershipBodyLimit)
     if frontend_origin:
         parsed = urlsplit(frontend_origin)
         if (parsed.scheme not in {"http", "https"} or not parsed.hostname
@@ -295,6 +299,10 @@ def create_app(
             # Hide existence of inaccessible or revoked workspaces.
             raise HTTPException(status_code=404, detail="Workspace not found")
         return workspace
+
+    if membership_management:
+        from .membership_api import register_memberships
+        register_memberships(app, store, principal)
 
     if (recording_store is None) != (recording_storage is None):
         raise ValueError("Both recording dependencies are required")

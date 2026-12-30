@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import App from '../src/App';
 import { makeClient, RequestError } from '../src/api';
-import type { Client, Session, Workspace, Recording, AnalysisJob, SearchOptions, SearchResult, PassageResult } from '../src/api';
+import type { Client, Session, Workspace, WorkspaceMember, Recording, AnalysisJob, SearchOptions, SearchResult, PassageResult } from '../src/api';
 import { rankedPassage } from './passageFixture';
 
 const workspace = { id: 'd2719daf-bc2f-49cf-b40c-bd2d4fef7504', name: 'Private workspace' };
@@ -22,6 +22,8 @@ function mockedClient() {
     signIn: vi.fn(async () => session),
     signOut: vi.fn(async () => {}),
     listWorkspaces: vi.fn(async (): Promise<Workspace[]> => [workspace]),
+    listWorkspaceMembers: vi.fn(async (_session: Session, _workspaceId: string, _signal?: AbortSignal): Promise<WorkspaceMember[]> => []),
+    revokeWorkspaceMember: vi.fn(async (_session: Session, _workspaceId: string, _userId: string, _signal?: AbortSignal) => {}),
     createWorkspace: vi.fn(async () => ({ id: workspace.id, name: 'New workspace' })),
     listRecordings: vi.fn(async (_session: Session, _workspaceId: string, _signal?: AbortSignal): Promise<Recording[]> => []),
     requestRecordingErasure: vi.fn(async (_session: Session, _workspaceId: string, _recordingId: string, _signal?: AbortSignal): Promise<void> => {}),
@@ -54,6 +56,96 @@ afterEach(() => {
   vi.restoreAllMocks();
   localStorage.clear();
   sessionStorage.clear();
+});
+
+describe('workspace membership management', () => {
+  const owner: WorkspaceMember = {user_id: 'c2719daf-bc2f-49cf-b40c-bd2d4fef7504', role: 'owner', active: true};
+  const member: WorkspaceMember = {user_id: 'a2719daf-bc2f-49cf-b40c-bd2d4fef7504', role: 'viewer', active: true};
+  const other = {id: 'e2719daf-bc2f-49cf-b40c-bd2d4fef7504', name: 'Other workspace'};
+  const load = 'Load workspace members';
+
+  it('requires confirmation and rereads membership after the server accepts revocation', async () => {
+    const client = mockedClient();
+    client.listWorkspaces.mockResolvedValue([{...workspace, role: 'owner'}]);
+    client.listWorkspaceMembers.mockResolvedValueOnce([owner, member]).mockResolvedValueOnce([owner, {...member, active: false}]);
+    let complete!: () => void;
+    client.revokeWorkspaceMember.mockImplementationOnce(() => new Promise<void>(resolve => { complete = resolve; }));
+    vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true);
+    render(<App client={client} />);
+    await signIn();
+    fireEvent.click(await screen.findByRole('button', {name: workspace.name}));
+    expect(client.listWorkspaceMembers).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', {name: load}));
+    const revoke = await screen.findByRole('button', {name: `Revoke access for ${member.user_id}`});
+    expect(screen.queryByRole('button', {name: `Revoke access for ${owner.user_id}`})).toBeNull();
+    fireEvent.click(revoke);
+    expect(client.revokeWorkspaceMember).not.toHaveBeenCalled();
+    fireEvent.click(revoke);
+    expect(client.revokeWorkspaceMember).toHaveBeenCalledWith(expect.anything(), workspace.id, member.user_id, expect.any(AbortSignal));
+    expect(revoke).toHaveProperty('disabled', true);
+    expect(screen.getByText(member.user_id)).toBeTruthy();
+    expect(screen.queryByText('Workspace access revoked.')).toBeNull();
+    await act(async () => complete());
+    expect(screen.getByText('Workspace access revoked.')).toBeTruthy();
+    expect(screen.getByText(/Inactive/)).toBeTruthy();
+    expect(screen.queryByRole('button', {name: `Revoke access for ${member.user_id}`})).toBeNull();
+    expect(client.listWorkspaceMembers).toHaveBeenCalledTimes(2);
+  });
+
+  it('hides the controls for known non-owners and handles uniform denial without ending the session', async () => {
+    const client = mockedClient();
+    client.listWorkspaces.mockResolvedValue([workspace, {...other, role: 'viewer'}]);
+    client.listWorkspaceMembers.mockRejectedValueOnce(new RequestError('forbidden'));
+    render(<App client={client} />);
+    await signIn();
+    fireEvent.click(await screen.findByRole('button', {name: other.name}));
+    expect(screen.queryByRole('button', {name: load})).toBeNull();
+    fireEvent.click(screen.getByRole('button', {name: workspace.name}));
+    fireEvent.click(screen.getByRole('button', {name: load}));
+    expect(await screen.findByText('Workspace members or the requested action are unavailable.')).toBeTruthy();
+    expect(screen.getByRole('button', {name: 'Sign out'})).toBeTruthy();
+    expect(client.revokeWorkspaceMember).not.toHaveBeenCalled();
+  });
+
+  it.each(['forbidden', 'unauthorized'] as const)('clears member IDs after a %s revocation', async code => {
+    const client = mockedClient();
+    client.listWorkspaceMembers.mockResolvedValueOnce([owner, member]);
+    client.revokeWorkspaceMember.mockRejectedValueOnce(new RequestError(code));
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    render(<App client={client} />);
+    await signIn();
+    fireEvent.click(await screen.findByRole('button', {name: workspace.name}));
+    fireEvent.click(screen.getByRole('button', {name: load}));
+    fireEvent.click(await screen.findByRole('button', {name: `Revoke access for ${member.user_id}`}));
+    await screen.findByText(code === 'forbidden' ? 'Workspace members or the requested action are unavailable.' :
+      'Your session ended. Sign in again to continue.');
+    expect(screen.queryByText(owner.user_id)).toBeNull();
+    expect(screen.queryByText(member.user_id)).toBeNull();
+    expect(screen.queryByText('Workspace access revoked.')).toBeNull();
+    expect(client.listWorkspaceMembers).toHaveBeenCalledTimes(1);
+  });
+
+  it('aborts pending results on a workspace switch and clears loaded rows on sign out', async () => {
+    const client = mockedClient();
+    client.listWorkspaces.mockResolvedValue([workspace, other]);
+    let complete!: (rows: WorkspaceMember[]) => void;
+    client.listWorkspaceMembers.mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
+    client.listWorkspaceMembers.mockResolvedValueOnce([owner]);
+    render(<App client={client} />);
+    await signIn();
+    fireEvent.click(await screen.findByRole('button', {name: workspace.name}));
+    fireEvent.click(screen.getByRole('button', {name: load}));
+    const signal = client.listWorkspaceMembers.mock.calls[0][2];
+    fireEvent.click(screen.getByRole('button', {name: other.name}));
+    expect(signal?.aborted).toBe(true);
+    await act(async () => complete([member]));
+    expect(screen.queryByText(member.user_id)).toBeNull();
+    fireEvent.click(screen.getByRole('button', {name: load}));
+    expect(await screen.findByText(owner.user_id)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', {name: 'Sign out'}));
+    await screen.findByRole('button', {name: 'Sign in'});
+    expect(screen.queryByText(owner.user_id)).toBeNull();
+  });
 });
 
 describe('local recording erasure requests', () => {

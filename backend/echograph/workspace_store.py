@@ -153,3 +153,44 @@ class WorkspaceStore:
         with self._engine.connect() as conn:
             return _permitted_workspace(principal_id, conn.execute(statement).one_or_none())
 
+
+    def list_members(self, principal_id: UUID, workspace_id: UUID) -> list[dict] | None:
+        """Owner-only bounded inventory; None means inaccessible."""
+        _require_uuid(principal_id)
+        _require_uuid(workspace_id)
+        with self._engine.connect() as conn:
+            conn.execute(text("SET LOCAL statement_timeout = '5s'"))
+            rows = conn.execute(
+                text("SELECT echograph.workspace_list_members(:p,:w)"),
+                {"p": principal_id, "w": workspace_id},
+            ).scalar_one()
+        if rows is None:
+            return None
+        if not isinstance(rows, list) or len(rows) > 100:
+            raise ValueError("Membership inventory unavailable")
+        result = []
+        seen = set()
+        for row in rows:
+            user_id = UUID(row["user_id"])
+            role = Role(row["role"]).value
+            active = row["active"]
+            if type(active) is not bool or user_id in seen:
+                raise ValueError("Membership inventory unavailable")
+            seen.add(user_id)
+            result.append({"user_id": user_id, "role": role, "active": active})
+        return result
+
+    def revoke_member(self, principal_id: UUID, workspace_id: UUID, target_id: UUID) -> bool:
+        """Revoke an existing non-owner without altering any other workspace."""
+        _require_uuid(principal_id)
+        _require_uuid(workspace_id)
+        _require_uuid(target_id)
+        with self._engine.connect() as conn:
+            conn = conn.execution_options(isolation_level="READ COMMITTED")
+            with conn.begin():
+                conn.execute(text("SET LOCAL lock_timeout = '5s'"))
+                conn.execute(text("SET LOCAL statement_timeout = '5s'"))
+                return conn.execute(
+                    text("SELECT echograph.workspace_revoke_member(:p,:w,:t)"),
+                    {"p": principal_id, "w": workspace_id, "t": target_id},
+                ).scalar_one() is True
