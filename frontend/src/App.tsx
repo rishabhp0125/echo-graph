@@ -6,6 +6,7 @@ import GraphPanel from './GraphPanel';
 import ComparisonPanel from './ComparisonPanel';
 import AnalysisPanel from './AnalysisPanel';
 import LibraryFilter from './LibraryFilter';
+import MemberPanel from './MemberPanel';
 import type { Client, Session, Workspace, Recording } from './api';
 
 function message(error: unknown): string {
@@ -280,6 +281,8 @@ function Workspaces({ client, session, onExpired }: { client: Client; session: S
           onClick={() => setSelectedId(item.id)}>{item.name}</button></li>)}</ul> :
       !error && <p>No workspaces yet.</p>}
   </section>
+  {selected && (selected.role === 'owner' || selected.role === undefined) &&
+    <MemberPanel key={'members:' + selected.id + ':' + refresh} client={client} session={session} workspaceId={selected.id} onExpired={onExpired} />}
   {selected && <Recordings key={selected.id + ":" + refresh} client={client} session={session} workspace={selected} onExpired={onExpired} />}
   </>;
 }

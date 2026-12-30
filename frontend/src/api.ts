@@ -13,6 +13,9 @@ export type AnnotationDraft = Readonly<{
 export type VersionAnnotation = AnnotationDraft & Readonly<{id: string}>;
 type WorkspaceRole = 'owner' | 'editor' | 'contributor' | 'viewer' | 'unknown';
 export type Workspace = Readonly<{ id: string; name: string; role?: WorkspaceRole }>;
+export type WorkspaceMember = Readonly<{
+  user_id: string; role: Exclude<WorkspaceRole, 'unknown'>; active: boolean;
+}>;
 export type Recording = Readonly<{
   id: string; workspace_id: string; filename: string; title: string;
   content_type: string; size_bytes: number; duration_seconds: number;
@@ -162,6 +165,18 @@ function workspace(value: unknown): Workspace {
   const role = value.role;
   return { ...parsed, role: role === 'owner' || role === 'editor' || role === 'contributor' || role === 'viewer'
     ? role : 'unknown' };
+}
+function workspaceMembers(value: unknown): WorkspaceMember[] {
+  if (!Array.isArray(value) || value.length > 100) unavailable();
+  const seen = new Set<string>();
+  return value.map(row => {
+    if (!record(row) || !exactKeys(row, ['user_id', 'role', 'active']) ||
+        typeof row.user_id !== 'string' || !uuid.test(row.user_id) || typeof row.active !== 'boolean' ||
+        (row.role !== 'owner' && row.role !== 'editor' && row.role !== 'contributor' && row.role !== 'viewer') ||
+        seen.has(row.user_id.toLowerCase())) unavailable();
+    seen.add(row.user_id.toLowerCase());
+    return {user_id: row.user_id, role: row.role, active: row.active};
+  });
 }
 function recording(value: unknown, workspaceId: string): Recording {
   if (!record(value) || typeof value.id !== 'string' || !uuid.test(value.id) ||
@@ -420,6 +435,9 @@ export function makeClient(config: Config, send = fetch, now = Date.now) {
     return p === undefined ? path : path + '/' + validWorkspaceId(p) + '/ideas' +
       (i === undefined ? '' : '/' + validWorkspaceId(i));
   }
+  function membersPath(workspaceId: string): string {
+    return '/api/workspaces/' + validWorkspaceId(workspaceId) + '/members';
+  }
   function annotationPath(workspace: string, project: string, idea: string, version: string): string {
     return projectPath(workspace, project, idea) + '/versions/' + validWorkspaceId(version) + '/annotations';
   }
@@ -530,6 +548,17 @@ export function makeClient(config: Config, send = fetch, now = Date.now) {
       const value = await json(response);
       if (!Array.isArray(value)) throw new RequestError('unavailable');
       return value.map(workspace);
+    },
+    async listWorkspaceMembers(session: Session, workspaceId: string, signal?: AbortSignal): Promise<WorkspaceMember[]> {
+      const response = await graphRequest(session, membersPath(workspaceId), signal);
+      return workspaceMembers(await json(response));
+    },
+    async revokeWorkspaceMember(session: Session, workspaceId: string, userId: string, signal?: AbortSignal): Promise<void> {
+      const path = membersPath(workspaceId) + '/' + validWorkspaceId(userId) + '/revoke';
+      const response = await request(config.apiOrigin + path, {
+        method: 'POST', headers: {Authorization: authorization(session), Accept: 'application/json'},
+      }, signal, true);
+      if (response.status !== 204) unavailable();
     },
     async createWorkspace(session: Session, name: string, signal?: AbortSignal): Promise<Workspace> {
       const trimmed = name.trim();

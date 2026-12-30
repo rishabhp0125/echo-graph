@@ -149,6 +149,7 @@ def create_app_from_env():
                 analysis_result_store=ResultStore(engine),
                 retrieval_vector_store=RetrievalVectorStore(engine),
                 graph_store=GraphStore(engine),
+                membership_management=True,
             )
 
         app = create_app(WorkspaceStore(engine), verifier, frontend_origin=origin, **options)

@@ -16,6 +16,49 @@ function mockSend(body: unknown, status = 200) {
   return vi.fn(async (_url: string | URL | Request, _init?: RequestInit) => reply(body, status));
 }
 
+describe('workspace membership requests', () => {
+  const member = {user_id: 'a2719daf-bc2f-49cf-b40c-bd2d4fef7504', role: 'viewer', active: true};
+  const path = `http://localhost:8000/api/workspaces/${workspace.id}/members`;
+
+  it('uses bearer-authenticated scoped requests and expects an empty 204 for revocation', async () => {
+    const controller = new AbortController();
+    const get = mockSend([member]);
+    const post = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) => new Response(null, {status: 204}));
+    await expect(makeClient(config, get, now).listWorkspaceMembers(session, workspace.id, controller.signal)).resolves.toEqual([member]);
+    await expect(makeClient(config, post, now).revokeWorkspaceMember(session, workspace.id, member.user_id, controller.signal)).resolves.toBeUndefined();
+    const options = {cache: 'no-store', credentials: 'omit', headers: {Authorization: `Bearer ${session.accessToken}`, Accept: 'application/json'}};
+    expect(get).toHaveBeenCalledWith(path, expect.objectContaining({...options, method: 'GET'}));
+    expect(post).toHaveBeenCalledWith(`${path}/${member.user_id}/revoke`, expect.objectContaining({...options, method: 'POST'}));
+    expect(post.mock.calls[0][1]?.body).toBeUndefined();
+    controller.abort();
+    expect(post.mock.calls[0][1]?.signal?.aborted).toBe(true);
+  });
+
+  it('rejects invalid scopes, malformed lists and unconfirmed revocation', async () => {
+    const send = mockSend([member]);
+    const client = makeClient(config, send, now);
+    await expect(client.listWorkspaceMembers(session, '../members')).rejects.toMatchObject({code: 'invalid'});
+    await expect(client.revokeWorkspaceMember(session, workspace.id, '../member')).rejects.toMatchObject({code: 'invalid'});
+    expect(send).not.toHaveBeenCalled();
+    for (const body of [member, [{...member, email: 'hidden@example.test'}], [{...member, role: 'admin'}],
+      [{...member, active: 'true'}], [member, {...member, user_id: member.user_id.toUpperCase()}]]) {
+      await expect(makeClient(config, mockSend(body), now).listWorkspaceMembers(session, workspace.id))
+        .rejects.toMatchObject({code: 'unavailable'});
+    }
+    await expect(client.revokeWorkspaceMember(session, workspace.id, member.user_id)).rejects.toMatchObject({code: 'unavailable'});
+  });
+
+  it.each([[404, 'forbidden'], [401, 'unauthorized']])('maps status %i for both operations', async (status, code) => {
+    const client = makeClient(config, mockSend({subject: member.user_id}, status), now);
+    for (const operation of [
+      client.listWorkspaceMembers(session, workspace.id),
+      client.revokeWorkspaceMember(session, workspace.id, member.user_id),
+    ]) {
+      await expect(operation).rejects.toMatchObject({code});
+    }
+  });
+});
+
 describe('public config', () => {
   it('accepts public keys and loopback API only', () => {
     expect(config).toEqual({
