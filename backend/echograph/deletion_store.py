@@ -14,7 +14,7 @@ from sqlalchemy.engine import Engine
 
 class _ErasureStorage(Protocol):
     def delete(self, object_key: UUID) -> None:
-        """Idempotently delete the exact authorized object or raise on failure."""
+        """Repeat-safe exact-object deletion; raise unless deletion is established."""
         ...
 
 
@@ -50,10 +50,11 @@ class DeletionWorkerStore:
     def process_next(self, storage: _ErasureStorage) -> bool:
         """Erase one queued original, never client-supplied keys or paths.
 
-        Only bounded, idempotent storage implementations are eligible.
+        Only bounded, repeat-safe exact-object storage implementations are eligible.
         Keep the DB row locked while deleting; only acknowledge on success.
-        If commit fails after storage succeeds, a later attempt can safely
-        repeat deletion. No spin-retry, no unbounded queue drain.
+        If commit fails after remote deletion, a later attempt must not
+        acknowledge an ambiguous missing object. Retain pending work until
+        trusted reconciliation establishes erasure. No spin-retry or drain.
         """
         with self._engine.connect() as conn:
             conn = conn.execution_options(isolation_level="READ COMMITTED")

@@ -2,14 +2,16 @@
 
 This is a transport foundation, NOT the recording storage adapter. A future
 adapter must provide private staging, current DB authorization, global quotas,
-orphan reconciliation and an idempotent erasure protocol before enabling it.
+orphan reconciliation and a recoverable erasure protocol before enabling it.
 The operator must verify the bucket is private and provision least-privilege
-credentials; this module neither provisions nor audits a bucket. No public URL,
+credentials; this module neither provisions nor audits a bucket. Erasure is
+only eligible for an independently audited unversioned bucket. No public URL,
 signed URL, browser credential, arbitrary path or object listing is supported.
 
 REST contract:
 https://supabase.com/docs/guides/storage/uploads/standard-uploads
 https://supabase.com/docs/guides/storage/serving/downloads
+https://supabase.com/docs/reference/javascript/storage-from-remove
 """
 from contextlib import contextmanager
 from hashlib import sha256
@@ -185,3 +187,53 @@ class HostedObjectTransport:
             if sha256(content).hexdigest() != expected_sha256:
                 raise StorageError("Hosted object verification failed")
             return content
+
+    def erase_confirmed(self, object_key: UUID) -> None:
+        """Erase one exact, immutable object with explicit provider confirmation.
+
+        Use only for a DB-authorized pending erasure in an audited private,
+        unversioned bucket. An empty result, denied/missing object, malformed
+        response or transport error may indicate an ambiguous remote outcome.
+        Never infer success from absence or automatically retry; retain the
+        pending erasure and reconcile before releasing its quota reservation.
+        A provider acknowledgment is not proof of physical backup erasure.
+        """
+        if type(object_key) is not UUID:
+            raise StorageError("Invalid hosted object key")
+        key = object_key.hex
+        body = json.dumps({"prefixes": [key]}, separators=(",", ":")).encode("ascii")
+        with self._request("DELETE", f"/{self._bucket}", content=body,
+                           headers={"Content-Type": "application/json"}) as (response, deadline):
+            if response.status_code != 200:
+                raise StorageError("Hosted erasure not confirmed")
+
+            def unique_fields(pairs):
+                fields = {}
+                for name, value in pairs:
+                    if name in fields:
+                        raise StorageError("Hosted erasure not confirmed")
+                    fields[name] = value
+                return fields
+
+            payload = json.loads(_bounded_body(response, _CONTROL_BYTES, deadline),
+                                 object_pairs_hook=unique_fields)
+            if (not isinstance(payload, list) or len(payload) != 1
+                    or not isinstance(payload[0], dict)
+                    or payload[0].get("name") != key
+                    or ("bucket_id" in payload[0] and payload[0]["bucket_id"] != self._bucket)):
+                raise StorageError("Hosted erasure not confirmed")
+
+
+class HostedErasureStorage:
+    """Internal exact-key erasure adapter; intentionally not wired at runtime.
+
+    A repeated call is safe for this immutable object key, but may fail
+    conservatively if a prior request deleted it without an acknowledged
+    result. A durable reconciliation protocol is required before activation.
+    """
+
+    def __init__(self, transport: HostedObjectTransport):
+        self._transport = transport
+
+    def delete(self, object_key: UUID) -> None:
+        self._transport.erase_confirmed(object_key)
