@@ -199,9 +199,9 @@ workflow, or provider-connectivity evidence.
 ## 6. Storage, worker and public release gates remain unmet
 
 Current `HostedObjectTransport` supports bounded verified upload/read and
-rejects collisions; it is not a production recording adapter. It does not
-provision or audit a bucket, delete objects, reconcile ambiguous writes or
-enforce global quota. `HostedReadStaging` uses a short-lived bounded verified
+exact-key deletion confirmation; it rejects collisions and is not a production
+recording adapter. It does not provision or audit a bucket, reconcile ambiguous
+writes/deletions or enforce global quota. `HostedReadStaging` uses a short-lived bounded verified
 temporary file, and `process_next_hosted` binds each read to an exact active
 job lease, checks authorization again before decoding and atomically publishes
 only a fenced durable result. These components are not wired to the readiness
@@ -221,8 +221,24 @@ reconciliation), authorized exact-object erasure with durable pending work
 and safe acknowledgement, and bounded scheduling/recovery after process
 interruption. Migration 007's pending-deletion outbox counts pending bytes
 and acks only in the transaction that locks the exact object after storage
-deletion; a transport failure or crash must retry safely. No bulk cleanup
-based on untrusted listing or ambiguous upload. Lease expiry, revocation,
+deletion. The unwired internal `HostedErasureStorage` adapter sends one
+UUID-derived key to the configured private bucket and accepts only a bounded
+HTTP 200 response naming exactly that key. This is provider acknowledgment,
+not independent evidence of physical byte destruction. An empty response,
+missing object, denial, timeout, malformed response or DB commit failure
+must not be silently treated as success. A repeated exact-key delete after
+an ambiguous outcome can fail closed and leave the oldest pending item and
+its quota reservation blocked; do not spin-retry or automatically clear it.
+A trusted, independently authorized reconciliation protocol and a tested
+recovery/queue policy remain necessary before hosted audio traffic. Verify
+the bucket's unversioned deletion semantics and actual response contract
+using an owner-approved disposable object; a version delete marker, cache,
+backup or inaccessible object is not proof of erasure. Scope the deletion
+credential separately to the exact private bucket, with only the required
+SELECT/DELETE policies, never a broad service-role bypass. See
+[Supabase remove](https://supabase.com/docs/reference/javascript/storage-from-remove)
+and [Storage access control](https://supabase.com/docs/guides/storage/security/access-control).
+No bulk cleanup based on untrusted listing or ambiguous upload. Lease expiry, revocation,
 or deletion must prevent stale worker publication. Enforce overall quota,
 max request sizes/duration, concurrency, global temporary-space and cost
 bounds; process-local locks alone do not enforce shared limits.

@@ -7,18 +7,22 @@ from array import array
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import os
+import json
 import sys
 from threading import Barrier
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
+import httpx
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from echograph.audio_features import _extract_pcm
 from echograph.deletion_store import DeletionStore, DeletionWorkerStore
+from echograph.hosted_storage import HostedErasureStorage, HostedObjectTransport
+from echograph.private_storage import StorageError
 from echograph.job_store import JobStore, WorkerJobStore
 from echograph.media_validation import AudioValidation, UploadMetadata
 from echograph.pitch_analysis import analyze_pitch_pcm
@@ -214,6 +218,51 @@ class DeletionStoreTests(unittest.TestCase):
         self.assertTrue(self.worker.process_next(storage))
         self.assertEqual(storage.calls, [key, key])
         self.assertEqual(self.pending(workspace), [])
+        with patch("echograph.recording_store.MAX_WORKSPACE_RECORDING_BYTES", 4096):
+            self.add(owner, workspace, size=4096)
+
+    def test_hosted_erasure_ambiguous_outcome_keeps_outbox_and_quota(self):
+        owner, workspace = self.workspace()
+        record, key = self.add(owner, workspace, size=4096)
+        self.assertTrue(self.deletion.request(owner, workspace, record))
+        calls = []
+        outcomes = iter([
+            httpx.Response(200, stream=httpx.ByteStream(b"[]")),
+            httpx.Response(403, stream=httpx.ByteStream(b'{"message":"denied"}')),
+            httpx.ReadTimeout("simulated ambiguous response"),
+            httpx.Response(200, stream=httpx.ByteStream(json.dumps([{"name": key.hex}]).encode())),
+        ])
+
+        def handler(request):
+            calls.append((request.method, request.url.path, request.content))
+            outcome = next(outcomes)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        transport = HostedObjectTransport(
+            project_ref="abcdefghijklmnopqrst", bucket="private-recordings",
+            api_key="test-key", bearer_token="test-token",
+            transport=httpx.MockTransport(handler),
+        )
+        self.addCleanup(transport.close)
+        storage = HostedErasureStorage(transport)
+        for _ in range(3):
+            with self.assertRaises(StorageError):
+                self.worker.process_next(storage)
+            self.assertEqual(self.pending(workspace), [(key, 4096)])
+            self.assertEqual(self.recordings.list_recordings(owner, workspace), [])
+            with patch("echograph.recording_store.MAX_WORKSPACE_RECORDING_BYTES", 4096):
+                with self.assertRaises(RecordingQuotaExceeded):
+                    self.add(owner, workspace, size=1)
+        self.assertTrue(self.worker.process_next(storage))
+        self.assertEqual(self.pending(workspace), [])
+        self.assertFalse(self.worker.process_next(storage))
+        self.assertEqual(len(calls), 4)
+        for method, path, body in calls:
+            self.assertEqual(method, "DELETE")
+            self.assertEqual(path, "/storage/v1/object/private-recordings")
+            self.assertEqual(json.loads(body), {"prefixes": [key.hex]})
         with patch("echograph.recording_store.MAX_WORKSPACE_RECORDING_BYTES", 4096):
             self.add(owner, workspace, size=4096)
 

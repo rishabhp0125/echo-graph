@@ -6,7 +6,7 @@ from uuid import UUID
 
 import httpx
 
-from echograph.hosted_storage import HostedObjectTransport
+from echograph.hosted_storage import HostedErasureStorage, HostedObjectTransport
 from echograph.media_validation import MAX_FILE_BYTES
 from echograph.private_storage import StorageCollisionError, StorageError
 
@@ -216,3 +216,84 @@ class HostedStorageTests(unittest.TestCase):
             self.read(client)
         self.assertEqual(self.read(client), _BYTES)
         self.assertEqual(called, ["GET", "GET"])
+
+    def test_erasure_adapter_requests_one_exact_immutable_key(self):
+        calls = []
+        reply = response(200, json.dumps([{"name": _KEY.hex,
+                                           "bucket_id": _CONF["bucket"]}]).encode())
+
+        def handle(request):
+            calls.append(request)
+            return reply
+
+        storage = HostedErasureStorage(self.client(handle))
+        self.assertIsNone(storage.delete(_KEY))
+        self.assertEqual(len(calls), 1)
+        request = calls[0]
+        self.assertEqual(request.method, "DELETE")
+        self.assertEqual(str(request.url), _BASE + "/" + _CONF["bucket"])
+        self.assertEqual(json.loads(request.content), {"prefixes": [_KEY.hex]})
+        self.assertEqual(request.headers["content-type"], "application/json")
+        self.assertEqual(request.headers["authorization"], "Bearer " + _CONF["bearer_token"])
+        self.assertEqual(request.headers["apikey"], _CONF["api_key"])
+        self.assertEqual(request.headers["cache-control"], "no-store")
+        self.assertEqual(request.extensions["timeout"]["read"], 5.0)
+        self.assertTrue(reply.stream.closed)
+
+    def test_erasure_rejects_invalid_keys_before_request(self):
+        storage = HostedErasureStorage(self.client(lambda _: self.fail("Unexpected request")))
+        for key in (_KEY.hex, str(_KEY), "../danger", "", None, False, 1):
+            with self.assertRaises(StorageError):
+                storage.delete(key)
+
+    def test_erasure_requires_exact_confirmation_and_bounded_response(self):
+        good = json.dumps([{"name": _KEY.hex}]).encode()
+        for reply in (
+            response(200, b"[]"),
+            response(200, b"{}"),
+            response(200, b'[{}]'),
+            response(200, b'["' + _KEY.hex.encode() + b'"]'),
+            response(200, b'[{"name":"other"}]'),
+            response(200, b'[{"name":"' + _PATH[1:].encode() + b'"}]'),
+            response(200, json.dumps([{"name": _KEY.hex}, {"name": _KEY.hex}]).encode()),
+            response(200, json.dumps([{"name": _KEY.hex, "bucket_id": "other"}]).encode()),
+            response(200, b'[{"name":"other","name":"' + _KEY.hex.encode() + b'"}]'),
+            response(200, b"not JSON"),
+            response(200, b"x" * 4097),
+            response(200, good, headers={"Content-Length": "4097"}),
+            response(200, good, headers={"Content-Encoding": "gzip"}),
+            response(204),
+            response(201, good),
+            response(401, b"private error"),
+            response(403, b"private error"),
+            response(404, b"private error"),
+            response(500, b"private error"),
+            response(307, headers={"Location": "https://foreign.example/private"}),
+        ):
+            calls = []
+
+            def handle(request):
+                calls.append(request)
+                return reply
+
+            with self.assertRaises(StorageError) as error:
+                self.client(handle).erase_confirmed(_KEY)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0].method, "DELETE")
+            self.assertNotIn("private error", str(error.exception))
+            self.assertNotIn(_KEY.hex, str(error.exception))
+            self.assertTrue(reply.stream.closed)
+
+    def test_erasure_ambiguous_transport_error_never_retries_or_leaks(self):
+        calls = []
+
+        def handle(request):
+            calls.append(request)
+            raise httpx.ReadTimeout("SECRET " + _KEY.hex)
+
+        with self.assertRaises(StorageError) as error:
+            self.client(handle).erase_confirmed(_KEY)
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("SECRET", str(error.exception))
+        self.assertNotIn(_KEY.hex, str(error.exception))
+        self.assertIsNone(error.exception.__cause__)
