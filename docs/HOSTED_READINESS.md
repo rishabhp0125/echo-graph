@@ -42,9 +42,10 @@ psql -X -v ON_ERROR_STOP=1 -f backend/migrations/008_version_graph.sql
 psql -X -v ON_ERROR_STOP=1 -f backend/migrations/009_annotations.sql
 psql -X -v ON_ERROR_STOP=1 -f backend/migrations/010_preferred_take.sql
 psql -X -v ON_ERROR_STOP=1 -f backend/migrations/011_membership_revocation.sql
+psql -X -v ON_ERROR_STOP=1 -f backend/migrations/012_hosted_upload_reservations.sql
 ```
 
-All eleven are transactional individual scripts, not a single all-or-nothing
+All twelve are transactional individual scripts, not a single all-or-nothing
 upgrade; they are not a repeatable migration runner. Record the exact commit,
 ordered applied filenames, transaction outcome and catalog/grant checks, stopping
 on first failure. Check actual installed PostgreSQL version, pgvector availability,
@@ -216,7 +217,22 @@ do not expose or substitute it to make a failing test pass. No public/signed
 URL until authorization and revocation behavior is implemented and tested.
 See [storage access model](https://supabase.com/docs/guides/storage/buckets/fundamentals).
 
-Complete durable hosted allocation/ingestion (including ambiguous upload
+Migration 012 adds a server-only, durable pre-upload capacity reservation.
+It counts live recordings, pending erasures and both unstarted/started
+reservations in the same global/workspace allocation limits. It blocks
+duplicate digests and key reuse and uses the existing global lock; access is
+rechecked under lock. Only the matching current authorized principal and
+attempt token can begin once or cancel an unstarted reservation. The begin
+transaction must commit before any object request. A lost commit, revocation,
+or interrupted started attempt keeps the reservation; there is no automatic
+expiry or release based on age or provider absence. The reservation helper is
+unwired; no provider write or promotion is implemented. Never call it in
+production until atomic promotion, authorized reconciliation, queue recovery
+and a controlled integration test complete. No new login is required for
+these scoped API-role functions; verify no direct table access and no PUBLIC,
+anon/authenticated, analysis-worker or deletion-worker execution.
+
+Complete hosted ingestion (atomic promotion and ambiguous upload
 reconciliation), authorized exact-object erasure with durable pending work
 and safe acknowledgement, and bounded scheduling/recovery after process
 interruption. Migration 007's pending-deletion outbox counts pending bytes
