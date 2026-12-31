@@ -175,7 +175,10 @@ class HostedObjectTransport:
         """Return bytes only after a bounded, exact digest and size check.
 
         The trusted caller must authorize against the current recording row
-        before use AND recheck before processing/publication. The provider's
+        before use AND recheck before processing/publication. Only the internal
+        ingestion coordinator may verify a just-written exact reserved object
+        before its atomic, current-membership-fenced registration; it must
+        never return these bytes to any requester. The provider's
         authenticated endpoint may cache responses; this transport is not a
         revocation gate or proof of physical erasure.
         """

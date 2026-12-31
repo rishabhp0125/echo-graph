@@ -43,9 +43,10 @@ psql -X -v ON_ERROR_STOP=1 -f backend/migrations/009_annotations.sql
 psql -X -v ON_ERROR_STOP=1 -f backend/migrations/010_preferred_take.sql
 psql -X -v ON_ERROR_STOP=1 -f backend/migrations/011_membership_revocation.sql
 psql -X -v ON_ERROR_STOP=1 -f backend/migrations/012_hosted_upload_reservations.sql
+psql -X -v ON_ERROR_STOP=1 -f backend/migrations/013_hosted_upload_promotion.sql
 ```
 
-All twelve are transactional individual scripts, not a single all-or-nothing
+All thirteen are transactional individual scripts, not a single all-or-nothing
 upgrade; they are not a repeatable migration runner. Record the exact commit,
 ordered applied filenames, transaction outcome and catalog/grant checks, stopping
 on first failure. Check actual installed PostgreSQL version, pgvector availability,
@@ -225,14 +226,22 @@ rechecked under lock. Only the matching current authorized principal and
 attempt token can begin once or cancel an unstarted reservation. The begin
 transaction must commit before any object request. A lost commit, revocation,
 or interrupted started attempt keeps the reservation; there is no automatic
-expiry or release based on age or provider absence. The reservation helper is
-unwired; no provider write or promotion is implemented. Never call it in
-production until atomic promotion, authorized reconciliation, queue recovery
-and a controlled integration test complete. No new login is required for
+expiry or release based on age or provider absence. The reservation helper and internal ingestion coordinator
+remain unwired from HTTP routes. Migration 013 exchanges the exact started
+reservation for an immutable recording in one transaction under the global
+lock; rechecks current write membership, token, scope, size, digest and
+rights attestation. The coordinator requires successful exact-key upload
+acknowledgment and bounded private readback matching the validated snapshot
+before registration; no user-visible readback. An interrupted write or
+ambiguous registration commit must not trigger deletion, blind replay, or
+release of capacity. The database cannot independently attest provider
+behavior; only this trusted coordinator may call promotion. Never activate
+in production until authorized reconciliation, queue recovery, restricted
+credential checks and controlled real provider integration complete. No new login is required for
 these scoped API-role functions; verify no direct table access and no PUBLIC,
 anon/authenticated, analysis-worker or deletion-worker execution.
 
-Complete hosted ingestion (atomic promotion and ambiguous upload
+Complete hosted ingestion (secure HTTP wiring and ambiguous upload
 reconciliation), authorized exact-object erasure with durable pending work
 and safe acknowledgement, and bounded scheduling/recovery after process
 interruption. Migration 007's pending-deletion outbox counts pending bytes

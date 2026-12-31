@@ -3,7 +3,7 @@
 No HTTP route or provider operation is performed here. A ticket is server-only
 and never returned to a client or logged. A started ticket cannot be cancelled:
 a lost commit or provider response is ambiguous and must retain capacity until
-a future independently verified reconciliation/promotion protocol resolves it.
+verified atomic promotion or a future reconciliation protocol resolves it.
 """
 from dataclasses import dataclass
 import re
@@ -12,7 +12,8 @@ from uuid import UUID, uuid4
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
-from .media_validation import AudioValidation, MAX_FILE_BYTES
+from .media_validation import AudioValidation, MAX_FILE_BYTES, UploadMetadata
+from .recording_store import _validate_input
 from .private_storage import StorageError
 from .recording_contract import (
     DuplicateRecording, RecordingAccessDenied, RecordingQuotaExceeded,
@@ -96,3 +97,41 @@ class HostedUploadReservations:
         return self._transition(ticket, text("""
             SELECT echograph.cancel_unstarted_hosted_upload(:p,:w,:k,:t)
         """))
+
+    def promote(self, ticket: HostedUploadReservation, metadata: UploadMetadata,
+                validated: AudioValidation) -> UUID:
+        """Trusted coordinator only after exact provider upload and readback.
+
+        SQL fences the started ticket and checks current membership, rights,
+        size and digest. The database cannot verify the external provider;
+        this method must not be exposed separately to untrusted callers.
+        """
+        arguments = self._arguments(ticket)
+        metadata = _validate_input(metadata, validated)
+        if (ticket.size_bytes != validated.size_bytes
+                or ticket.sha256_hex != validated.sha256_hex):
+            raise StorageError("Hosted allocation mismatch")
+        recording_id = uuid4()
+        with self._engine.connect() as conn:
+            conn = conn.execution_options(isolation_level="READ COMMITTED")
+            with conn.begin():
+                conn.execute(text("SET LOCAL lock_timeout = '5s'"))
+                promoted = conn.execute(text("""
+                    SELECT echograph.promote_hosted_upload(
+                        :p,:w,:k,:t,:recording,:size,CAST(:digest AS varchar),
+                        CAST(:filename AS varchar),CAST(:title AS varchar),
+                        CAST(:content_type AS varchar),:authorized,
+                        CAST(:duration AS double precision),:sample_rate,
+                        :channels,CAST(:codec AS text),CAST(:format AS text))
+                """), {**arguments, "recording": recording_id,
+                       "size": validated.size_bytes, "digest": validated.sha256_hex,
+                       "filename": metadata.filename, "title": metadata.title,
+                       "content_type": metadata.content_type,
+                       "authorized": metadata.authorized,
+                       "duration": validated.duration_seconds,
+                       "sample_rate": validated.sample_rate,
+                       "channels": validated.channels, "codec": validated.codec,
+                       "format": validated.format}).scalar_one()
+                if promoted is not True:
+                    raise StorageError("Hosted registration not confirmed")
+        return recording_id
