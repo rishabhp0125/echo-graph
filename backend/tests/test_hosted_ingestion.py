@@ -32,7 +32,7 @@ _TICKET = HostedUploadReservation(_PRINCIPAL, _WORKSPACE, _KEY, _TOKEN, _SIZE, _
 class HostedIngestionTests(unittest.TestCase):
     def setUp(self):
         self.steps = Mock()
-        self.reservations = Mock(spec=["reserve", "begin", "promote", "cancel_unstarted"])
+        self.reservations = Mock(spec=["reserve", "begin", "promote", "cancel_unstarted", "mark_quiescent_verified"])
         self.transport = Mock(spec=["upload_verified", "read_verified", "erase_confirmed"])
         self.steps.attach_mock(self.reservations, "reservations")
         self.steps.attach_mock(self.transport, "transport")
@@ -40,6 +40,7 @@ class HostedIngestionTests(unittest.TestCase):
         self.reservations.begin.return_value = True
         self.transport.upload_verified.return_value = None
         self.transport.read_verified.return_value = _BYTES
+        self.reservations.mark_quiescent_verified.return_value = True
         self.reservations.promote.return_value = _RECORDING
         self.ingestion = HostedRecordingIngestion(self.reservations, self.transport)
         self.expected = [
@@ -47,6 +48,7 @@ class HostedIngestionTests(unittest.TestCase):
             call.reservations.begin(_TICKET),
             call.transport.upload_verified(_KEY, _BYTES, expected_size=_SIZE, expected_sha256=_DIGEST),
             call.transport.read_verified(_KEY, expected_size=_SIZE, expected_sha256=_DIGEST),
+            call.reservations.mark_quiescent_verified(_TICKET),
             call.reservations.promote(_TICKET, _METADATA, _VALIDATED),
         ]
 
@@ -147,8 +149,15 @@ class HostedIngestionTests(unittest.TestCase):
             with self.subTest(error=type(error).__name__):
                 self.steps.reset_mock()
                 self.reservations.promote.side_effect = error
-                self.assert_failed_at(5, type(error))
+                self.assert_failed_at(6, type(error))
 
+
+    def test_completion_fence_failure_never_promotes_or_retries(self):
+        self.reservations.mark_quiescent_verified.return_value = False
+        self.assert_failed_at(5)
+        self.steps.reset_mock()
+        self.reservations.mark_quiescent_verified.side_effect = SQLAlchemyError("private-db-detail")
+        self.assert_failed_at(5)
 
     def test_database_commit_error_is_sanitized_and_never_retried(self):
         self.reservations.promote.side_effect = SQLAlchemyError("private-db-detail")

@@ -1,9 +1,9 @@
 """Internal durable capacity reservation before any hosted object write.
 
 No HTTP route or provider operation is performed here. A ticket is server-only
-and never returned to a client or logged. A started ticket cannot be cancelled:
-a lost commit or provider response is ambiguous and must retain capacity until
-verified atomic promotion or a future reconciliation protocol resolves it.
+and never returned to a client or logged. A started ticket cannot be cancelled on age, absence or ambiguous provider
+response. Capacity remains held until atomic promotion or an authorized
+recovery transition after positively verified write completion.
 """
 from dataclasses import dataclass
 import re
@@ -97,6 +97,47 @@ class HostedUploadReservations:
         return self._transition(ticket, text("""
             SELECT echograph.cancel_unstarted_hosted_upload(:p,:w,:k,:t)
         """))
+
+    def mark_quiescent_verified(self, ticket: HostedUploadReservation) -> bool:
+        """Record a conclusively completed one-shot write and exact readback.
+
+        Only the trusted ingestion coordinator may invoke this after upload
+        acknowledgment and matching readback, when there are no outstanding
+        writes. It grants no access and transfers no capacity. A revoked
+        uploader may have finished the transfer; record that fact without
+        granting that uploader recovery or promotion authority.
+        """
+        arguments = self._arguments(ticket)
+        with self._engine.connect() as conn:
+            conn = conn.execution_options(isolation_level="READ COMMITTED")
+            with conn.begin():
+                conn.execute(text("SET LOCAL lock_timeout = '5s'"))
+                return conn.execute(text("""
+                    SELECT echograph.mark_hosted_upload_quiescent(
+                        :p,:w,:k,:t,:s,CAST(:d AS varchar))
+                """), {**arguments, "s": ticket.size_bytes,
+                       "d": ticket.sha256_hex}).scalar_one() is True
+
+    def recover(self, owner_id: UUID, ticket: HostedUploadReservation) -> str:
+        """One exact owner-authorized recovery; no public route or provider I/O.
+
+        A never-started reservation may be cancelled. A positively completed
+        write may be queued for erasure without releasing its capacity.
+        Otherwise fail closed. Tickets come from trusted server state only.
+        """
+        if type(owner_id) is not UUID:
+            raise ValueError("Invalid recovery principal")
+        arguments = self._arguments(ticket)
+        with self._engine.connect() as conn:
+            conn = conn.execution_options(isolation_level="READ COMMITTED")
+            with conn.begin():
+                conn.execute(text("SET LOCAL lock_timeout = '5s'"))
+                result = conn.execute(text("""
+                    SELECT echograph.recover_hosted_upload(:owner,:w,:k,:t)
+                """), {**arguments, "owner": owner_id}).scalar_one()
+                if result not in ("cancelled", "queued", "unavailable"):
+                    raise StorageError("Hosted recovery unavailable")
+                return result
 
     def promote(self, ticket: HostedUploadReservation, metadata: UploadMetadata,
                 validated: AudioValidation) -> UUID:
