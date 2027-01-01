@@ -61,6 +61,12 @@ class HostedRecordingIngestion:
             confirmed = self._transport.read_verified(ticket.object_key, **evidence)
             if type(confirmed) is not bytes or confirmed != content:
                 raise StorageError("Hosted object verification failed")
+            # A durable completion fence distinguishes this positively
+            # completed one-shot write from timeouts or ambiguous writes.
+            # It grants no additional recording access. An active owner may
+            # later queue this exact orphan, but never automatically erase it.
+            if self._reservations.mark_quiescent_verified(ticket) is not True:
+                raise StorageError("Hosted completion not confirmed")
             return self._reservations.promote(ticket, metadata, validated)
         except SQLAlchemyError:
             # Commit may have succeeded even if the connection failed.

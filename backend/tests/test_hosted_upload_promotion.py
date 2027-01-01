@@ -18,7 +18,7 @@ from sqlalchemy.exc import DBAPIError, IntegrityError
 from echograph.recording_store import RecordingStore
 from echograph.hosted_ingestion import HostedRecordingIngestion
 from echograph.hosted_storage import HostedObjectTransport
-from echograph.hosted_upload_reservations import HostedUploadReservations
+from echograph.hosted_upload_reservations import HostedUploadReservation, HostedUploadReservations
 from echograph.media_validation import AudioValidation, UploadMetadata
 from echograph.private_storage import StorageError
 from echograph.workspace_store import WorkspaceStore
@@ -309,10 +309,25 @@ class HostedUploadPromotionTests(unittest.TestCase):
         self.assertEqual(self.recordings.list_recordings(owner, workspace), [])
         self.assertEqual(self.counts(workspace), (1, len(content)))
         with self.admin.connect() as conn:
+            row = conn.execute(text("""
+                SELECT started,quiescent_verified,object_key,attempt_token,
+                       size_bytes,sha256_hex
+                FROM echograph.hosted_upload_reservations WHERE workspace_id=:w
+            """), {"w": workspace}).one()
+            self.assertEqual((row.started, row.quiescent_verified), (True, True))
+            ticket = HostedUploadReservation(contributor, workspace, row.object_key,
+                                             row.attempt_token, row.size_bytes, row.sha256_hex)
+        reservations = HostedUploadReservations(self.api)
+        self.assertEqual(reservations.recover(contributor, ticket), "unavailable")
+        self.assertEqual(reservations.recover(owner, ticket), "queued")
+        self.assertEqual(reservations.recover(owner, ticket), "unavailable")
+        self.assertEqual(self.counts(workspace), (1, len(content)))
+        with self.admin.connect() as conn:
             self.assertEqual(conn.execute(text("""
-                SELECT started FROM echograph.hosted_upload_reservations
+                SELECT object_key,size_bytes FROM echograph.pending_recording_deletions
                 WHERE workspace_id=:w
-            """), {"w": workspace}).scalar_one(), True)
+            """), {"w": workspace}).one(), (ticket.object_key, len(content)))
+        self.assertEqual([r.method for r in requests], ["POST", "GET"])
 
     def test_worker_privilege_denied_and_stale_snapshot_fails_closed(self):
         owner, workspace = self.workspace()

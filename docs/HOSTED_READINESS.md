@@ -44,9 +44,10 @@ psql -X -v ON_ERROR_STOP=1 -f backend/migrations/010_preferred_take.sql
 psql -X -v ON_ERROR_STOP=1 -f backend/migrations/011_membership_revocation.sql
 psql -X -v ON_ERROR_STOP=1 -f backend/migrations/012_hosted_upload_reservations.sql
 psql -X -v ON_ERROR_STOP=1 -f backend/migrations/013_hosted_upload_promotion.sql
+psql -X -v ON_ERROR_STOP=1 -f backend/migrations/014_hosted_upload_recovery.sql
 ```
 
-All thirteen are transactional individual scripts, not a single all-or-nothing
+All fourteen are transactional individual scripts, not a single all-or-nothing
 upgrade; they are not a repeatable migration runner. Record the exact commit,
 ordered applied filenames, transaction outcome and catalog/grant checks, stopping
 on first failure. Check actual installed PostgreSQL version, pgvector availability,
@@ -240,6 +241,23 @@ in production until authorized reconciliation, queue recovery, restricted
 credential checks and controlled real provider integration complete. No new login is required for
 these scoped API-role functions; verify no direct table access and no PUBLIC,
 anon/authenticated, analysis-worker or deletion-worker execution.
+
+Migration 014 records a durable quiescence marker only after synchronous
+exact-key acknowledgment and readback of identical bytes by the trusted
+one-shot coordinator; it never infers completion from age, absence, or
+a failed provider call. Recording the fact of completion does not grant
+the uploader access and is permitted for the exact ticket even after
+revocation. A separate active workspace owner may authorize recovery of
+one exact server-held ticket. Under the global lock an unstarted
+reservation is removed; a verified-quiescent started reservation is
+exchanged for one pending erasure, keeping capacity counted. Promotion
+and recovery cannot both consume the reservation. An unmarked started
+attempt remains blocked, including after an ambiguous marker commit
+unless its durable state actually establishes completion. No public
+recovery route, ticket inventory (a lost in-memory ticket still needs a trusted recovery mechanism), provider deletion, or general ambiguous
+write recovery is enabled. Never expose keys/tokens or infer physical
+erasure from this transition. The separate deletion worker must still
+positively confirm the exact provider operation.
 
 Complete hosted ingestion (secure HTTP wiring and ambiguous upload
 reconciliation), authorized exact-object erasure with durable pending work
