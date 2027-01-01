@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import SQLAlchemyError
 
 from .media_validation import AudioValidation, MAX_FILE_BYTES, UploadMetadata
 from .recording_store import _validate_input
@@ -28,6 +29,19 @@ class HostedUploadReservation:
     attempt_token: UUID
     size_bytes: int
     sha256_hex: str
+
+
+@dataclass(frozen=True, repr=False)
+class HostedRecoveryCandidate:
+    """Internal, exact, state-fenced recovery handle; never serialize or log."""
+
+    workspace_id: UUID
+    object_key: UUID
+    attempt_token: UUID
+    recovery_state: str
+
+
+_RECOVERY_STATES = ("unstarted", "verified_quiescent")
 
 
 class HostedUploadReservations:
@@ -138,6 +152,74 @@ class HostedUploadReservations:
                 if result not in ("cancelled", "queued", "unavailable"):
                     raise StorageError("Hosted recovery unavailable")
                 return result
+
+    def list_recovery_candidates(self, owner_id: UUID, workspace_id: UUID,
+                                 limit: int = 10) -> list[HostedRecoveryCandidate]:
+        """Discover a bounded set of eligible lost tickets for a current owner.
+
+        A candidate is not authorization to mutate or transfer an object.
+        No uncertain started reservation is listed. This is not a public
+        API, and callers must never return the candidate fields to clients.
+        """
+        if (type(owner_id) is not UUID or type(workspace_id) is not UUID
+                or type(limit) is not int or not 1 <= limit <= 10):
+            raise ValueError("Invalid recovery discovery request")
+        try:
+            with self._engine.connect() as conn:
+                conn = conn.execution_options(isolation_level="READ COMMITTED")
+                with conn.begin():
+                    conn.execute(text("SET LOCAL lock_timeout = '5s'"))
+                    rows = conn.execute(text("""
+                        SELECT object_key,attempt_token,recovery_state
+                        FROM echograph.list_hosted_upload_recovery_candidates(
+                            :owner,:workspace,:limit)
+                    """), {"owner": owner_id, "workspace": workspace_id,
+                           "limit": limit}).fetchmany(limit + 1)
+                    if (len(rows) > limit
+                            or any(type(row.object_key) is not UUID
+                                   or type(row.attempt_token) is not UUID
+                                   or row.recovery_state not in _RECOVERY_STATES
+                                   for row in rows)
+                            or len({row.object_key for row in rows}) != len(rows)
+                            or len({row.attempt_token for row in rows}) != len(rows)):
+                        raise StorageError("Hosted recovery inventory unavailable")
+                    return [HostedRecoveryCandidate(workspace_id, row.object_key,
+                                                    row.attempt_token, row.recovery_state)
+                            for row in rows]
+        except SQLAlchemyError:
+            raise StorageError("Hosted recovery inventory unavailable") from None
+
+    def recover_candidate(self, owner_id: UUID, candidate: HostedRecoveryCandidate) -> str:
+        """Recover one explicitly chosen internal candidate, rechecking its state.
+
+        No provider I/O. A stale state (including unstarted -> completed)
+        cannot silently change cancellation into queuing physical erasure.
+        Never invoke automatically from inventory results or accept a
+        client-constructed candidate.
+        """
+        if (type(owner_id) is not UUID or type(candidate) is not HostedRecoveryCandidate
+                or not all(type(v) is UUID for v in (candidate.workspace_id,
+                    candidate.object_key, candidate.attempt_token))
+                or candidate.recovery_state not in _RECOVERY_STATES):
+            raise ValueError("Invalid recovery candidate")
+        try:
+            with self._engine.connect() as conn:
+                conn = conn.execution_options(isolation_level="READ COMMITTED")
+                with conn.begin():
+                    conn.execute(text("SET LOCAL lock_timeout = '5s'"))
+                    result = conn.execute(text("""
+                        SELECT echograph.recover_discovered_hosted_upload(
+                            :owner,:workspace,:key,:token,:state)
+                    """), {"owner": owner_id, "workspace": candidate.workspace_id,
+                           "key": candidate.object_key, "token": candidate.attempt_token,
+                           "state": candidate.recovery_state}).scalar_one()
+                    expected = ("cancelled" if candidate.recovery_state == "unstarted"
+                                else "queued")
+                    if result not in (expected, "unavailable"):
+                        raise StorageError("Hosted recovery unavailable")
+                    return result
+        except SQLAlchemyError:
+            raise StorageError("Hosted recovery unavailable") from None
 
     def promote(self, ticket: HostedUploadReservation, metadata: UploadMetadata,
                 validated: AudioValidation) -> UUID:
