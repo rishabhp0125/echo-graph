@@ -45,9 +45,10 @@ psql -X -v ON_ERROR_STOP=1 -f backend/migrations/011_membership_revocation.sql
 psql -X -v ON_ERROR_STOP=1 -f backend/migrations/012_hosted_upload_reservations.sql
 psql -X -v ON_ERROR_STOP=1 -f backend/migrations/013_hosted_upload_promotion.sql
 psql -X -v ON_ERROR_STOP=1 -f backend/migrations/014_hosted_upload_recovery.sql
+psql -X -v ON_ERROR_STOP=1 -f backend/migrations/015_hosted_upload_recovery_discovery.sql
 ```
 
-All fourteen are transactional individual scripts, not a single all-or-nothing
+All fifteen are transactional individual scripts, not a single all-or-nothing
 upgrade; they are not a repeatable migration runner. Record the exact commit,
 ordered applied filenames, transaction outcome and catalog/grant checks, stopping
 on first failure. Check actual installed PostgreSQL version, pgvector availability,
@@ -254,10 +255,22 @@ exchanged for one pending erasure, keeping capacity counted. Promotion
 and recovery cannot both consume the reservation. An unmarked started
 attempt remains blocked, including after an ambiguous marker commit
 unless its durable state actually establishes completion. No public
-recovery route, ticket inventory (a lost in-memory ticket still needs a trusted recovery mechanism), provider deletion, or general ambiguous
-write recovery is enabled. Never expose keys/tokens or infer physical
+recovery route, provider deletion, or general ambiguous write recovery is enabled. Never expose keys/tokens or infer physical
 erasure from this transition. The separate deletion worker must still
 positively confirm the exact provider operation.
+
+Migration 015 adds internal, owner-scoped discovery of up to ten eligible
+reservations, ordered deterministically. Only never-started or positively
+verified-quiescent reservations appear. The trusted server obtains only the
+exact key, attempt token and recovery state; these are never serialized to a
+client or logged. Selection is not authorization. An explicit recovery of
+one discovered candidate rechecks current owner membership, exact scope,
+token and expected state under the allocation lock before using migration
+014. In particular a stale unstarted candidate cannot become an erasure
+request after a concurrent start or completion. No automatic sweep, expiry,
+provider request, public inventory or recovery endpoint is enabled.
+Unmarked started attempts still need independently established quiescence;
+ambiguous deletion and failed acknowledgment remain separately unresolved.
 
 Complete hosted ingestion (secure HTTP wiring and ambiguous upload
 reconciliation), authorized exact-object erasure with durable pending work
