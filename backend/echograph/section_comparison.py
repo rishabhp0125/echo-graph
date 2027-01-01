@@ -30,7 +30,7 @@ MAX_CELLS = 5_400_000
 # Also bounds rounds that reject tiny paths without consuming many cells.
 MAX_ROUNDS = 24
 # A section must beat the chance reference by this factor unless it covers
-# nearly all of the shorter input.
+# nearly all of both inputs.
 _CHANCE_MARGIN = 1.5
 _NEAR_COMPLETE = 0.9
 _NEAR_COMPLETE_AGREEMENT = 0.95
@@ -241,8 +241,10 @@ def _supported(found: _Found, left, right, minimum: int, chance: int) -> bool:
     if found.score <= chance * _CHANCE_MARGIN:
         # Symmetric material matches its own decoys, so near-complete
         # correspondence is accepted on coverage instead.
-        shorter = min(sum(v is not None for v in left), sum(v is not None for v in right))
-        if (min(len(source_matched), len(candidate_matched)) < _NEAR_COMPLETE * shorter
+        # Both sides must be covered: a short input can be "complete" by chance
+        # inside a long low-variety one.
+        if (len(source_matched) < _NEAR_COMPLETE * sum(v is not None for v in left)
+                or len(candidate_matched) < _NEAR_COMPLETE * sum(v is not None for v in right)
                 or agreement < _NEAR_COMPLETE_AGREEMENT):
             return False
     for matched, span, values in (
@@ -333,20 +335,42 @@ def _time_scale(pairs):
     return slope, (1 + slope) / extent
 
 
-def _order(primary: list[tuple[int, _Found]]) -> set[int]:
-    """Indices outside the heaviest order-preserving chain of matched sections."""
-    ordered = sorted(primary, key=lambda item: (item[1].source.start, item[1].candidate.start))
-    chains = []
-    for index, found in ordered:
+def _shares(item: _Found, others) -> tuple[bool, bool]:
+    return (_mostly_inside(item.source, [o.source for o in others]),
+            _mostly_inside(item.candidate, [o.candidate for o in others]))
+
+
+def _order_chain(found: list[_Found]) -> set[int]:
+    """Heaviest order-preserving, non-reusing chain of sections."""
+    chains = []  # (weight, member indices), in source order
+    for index in sorted(range(len(found)),
+                        key=lambda k: (found[k].source.start, found[k].candidate.start)):
+        item = found[index]
         best = (0, ())
-        for weight, members, start in chains:
-            if start < found.candidate.start and weight > best[0]:
+        for weight, members in chains:
+            if (weight > best[0]
+                    and found[members[-1]].candidate.start < item.candidate.start
+                    and not any(_shares(item, [found[k] for k in members]))):
                 best = (weight, members)
-        chains.append((best[0] + len(found.pairs), best[1] + (index,), found.candidate.start))
-    if not chains:
-        return set()
-    keep = set(max(chains, key=lambda chain: chain[0])[1])
-    return {index for index, _ in primary} - keep
+        chains.append((best[0] + len(item.pairs), best[1] + (index,)))
+    return set(max(chains, key=lambda chain: chain[0])[1]) if chains else set()
+
+
+def _relations(found: list[_Found], chain: set[int]):
+    relations = ["matched"] * len(found)
+    primary = [found[k] for k in sorted(chain)]
+    for index, item in enumerate(found):
+        if index in chain:
+            continue
+        source_used, candidate_used = _shares(item, primary)
+        if source_used:
+            relations[index] = "repeated_in_candidate"
+        elif candidate_used:
+            relations[index] = "repeated_in_source"
+        else:
+            primary.append(item)
+    moved = {k for k, r in enumerate(relations) if r == "matched" and k not in chain}
+    return relations, moved
 
 
 def _gaps(length: int, spans) -> list[range]:
@@ -376,18 +400,21 @@ def _unmatched(side, pitch, values, spans, minimum):
 
 
 def _between(values, used, start: int, stop: int) -> range | None:
-    """Observed, otherwise unused positions between two neighbouring sections."""
-    free = [k for k in range(start, stop) if not used[k]]
-    if len(free) < 2 or sum(values[k] is not None for k in free) < 2:
-        return None
-    return range(free[0], free[-1] + 1)
+    """Most observed contiguous unused run between two neighbouring sections."""
+    best, best_observed, run_start = None, 1, None
+    for k in range(start, stop + 1):
+        if k < stop and not used[k]:
+            run_start = k if run_start is None else run_start
+        elif run_start is not None:
+            observed = sum(values[i] is not None for i in range(run_start, k))
+            if observed > best_observed:
+                best, best_observed = range(run_start, k), observed
+            run_start = None
+    return best
 
 
-def _classify_changes(found, excluded, sources, candidates, left, right):
-    chain = sorted(
-        (item for index, item in enumerate(found) if index not in excluded),
-        key=lambda item: item.source.start,
-    )
+def _classify_changes(found, members, sources, candidates, left, right):
+    chain = sorted((found[k] for k in members), key=lambda item: item.source.start)
     used_source = bytearray(len(left))
     used_candidate = bytearray(len(right))
     for item in found:
@@ -432,24 +459,14 @@ def compare_pitch_sections(source: PitchAnalysis, candidate: PitchAnalysis) -> S
         return _abstain("no_supported_section", truncated=truncated, minimum=minimum,
                         chance=chance)
 
-    relations, ambiguous = [], [False] * len(found)
+    ambiguous = [False] * len(found)
     for index, item in enumerate(found):
-        earlier = found[:index]
-        if _mostly_inside(item.source, [e.source for e in earlier]):
-            relation = "repeated_in_candidate"
-        elif _mostly_inside(item.candidate, [e.candidate for e in earlier]):
-            relation = "repeated_in_source"
-        else:
-            relation = "matched"
-        relations.append(relation)
-        for other, prior in enumerate(earlier):
-            shares = (_mostly_inside(item.source, [prior.source])
-                      or _mostly_inside(item.candidate, [prior.candidate]))
-            if shares and item.score >= prior.score * _COMPARABLE_RATIO:
+        for other, prior in enumerate(found[:index]):
+            if any(_shares(item, [prior])) and item.score >= prior.score * _COMPARABLE_RATIO:
                 ambiguous[index] = ambiguous[other] = True
 
-    primary = [(i, item) for i, item in enumerate(found) if relations[i] == "matched"]
-    moved = _order(primary)
+    chain = _order_chain(found)
+    relations, moved = _relations(found, chain)
     sections = []
     for index, item in enumerate(found):
         errors = [abs(left[i] - right[j]) for i, j in item.pairs]
@@ -461,6 +478,7 @@ def compare_pitch_sections(source: PitchAnalysis, candidate: PitchAnalysis) -> S
         coverage_candidate = len({j for _, j in item.pairs}) / len(item.candidate)
         stronger = (
             not ambiguous[index] and not truncated
+            and item.score > chance * _CHANCE_MARGIN
             and min(len({i for i, _ in item.pairs}), len({j for _, j in item.pairs})) >= 2 * minimum
             and agreement >= 0.9 and min(coverage_source, coverage_candidate) >= 0.8
         )
@@ -482,8 +500,7 @@ def compare_pitch_sections(source: PitchAnalysis, candidate: PitchAnalysis) -> S
             _unmatched("source", source, left, [f.source for f in found], minimum)
             + _unmatched("candidate", candidate, right, [f.candidate for f in found], minimum)
         )
-        excluded = moved | {i for i, relation in enumerate(relations) if relation != "matched"}
-        changes = _classify_changes(found, excluded, source, candidate, left, right)
+        changes = _classify_changes(found, chain, source, candidate, left, right)
     matched_source = {i for item in found for i, _ in item.pairs}
     matched_candidate = {j for item in found for _, j in item.pairs}
     return SectionComparison(

@@ -118,6 +118,37 @@ class SectionComparisonTests(unittest.TestCase):
         self.assertTrue(all(s.relation == "matched" for s in result.sections))
         self.assertEqual(result.changes, ())
 
+    def test_short_low_variety_input_is_not_complete_by_chance(self):
+        self.assert_abstained(
+            compare(sequence(0, 600, 3), sequence(100000, 30, 3)), "no_supported_section")
+
+    def test_change_spans_never_cover_matched_material(self):
+        a, b, m = sequence(1, 60), sequence(2, 60), sequence(3, 40)
+        result = compare(a + sequence(4, 15) + m + sequence(5, 15) + b,
+                         a + sequence(6, 15) + b + m)
+        self.assertTrue(result.changes)
+        for change in result.changes:
+            for section in result.sections:
+                for span, matched in ((change.source_span, section.source_span),
+                                      (change.candidate_span, section.candidate_span)):
+                    if span is not None:
+                        first, last = frames(span)
+                        low, high = frames(matched)
+                        self.assertTrue(last < low or first > high, (change, section))
+
+    def test_appended_noisier_repeat_is_not_reported_as_reordering(self):
+        a, b = sequence(1, 60), sequence(2, 80)
+        noisy = list(a)
+        noisy[30] = None
+        result = compare(a + b, noisy + sequence(8, 120) + b + sequence(9, 20) + a)
+        self.assertFalse(any(s.out_of_order for s in result.sections))
+        repeated, = [s for s in result.sections if s.relation != "matched"]
+        self.assertGreater(repeated.candidate_span.start_seconds, 100)
+
+    def test_mostly_missing_observations_abstain(self):
+        values = [None if i % 2 else v for i, v in enumerate(sequence(1, 200))]
+        self.assert_abstained(compare(values, values), "no_supported_section")
+
     def test_unrelated_input_abstains_with_no_difference_claims(self):
         result = compare(A, X)
         self.assert_abstained(result, "no_supported_section")
