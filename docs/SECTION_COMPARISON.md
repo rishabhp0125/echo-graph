@@ -7,7 +7,7 @@ AI-assisted (Claude Code). `sparse-pitch-sections-v1` is an internal engine besi
 Code: [section_alignment.py](../backend/echograph/section_alignment.py) (dynamic programming) and [section_comparison.py](../backend/echograph/section_comparison.py) (evidence and gates).
 
 1. **Alignment.** Smith–Waterman local alignment over the 0.5 s absolute-pitch observations, with "hold" moves that let one observation match two equal ones. This supports local tempo ratios from 0.5 to 2. A hold cannot absorb differing material.
-2. **Sections.** Repeated passes find further correspondences. A passage may recur on one side (`repeated_in_candidate`, `repeated_in_source`) but is never reported twice on both. Runs of three or more unsupported steps split a section.
+2. **Sections.** Repeated passes find further correspondences. A passage may recur on one side (`repeated_in_candidate`, `repeated_in_source`) but is never reported twice on both. Runs of three or more unsupported steps split a section. A partial overlap of up to three observations with an earlier, stronger section is treated as chance agreement: it is trimmed from the later section, which is then gated again. Only sections with disjoint, ordered ranges form the primary chain. Longer partial overlaps are marked `ambiguous` and `limited`, are not reported as reordered, and no change is reported beside them.
 3. **Chance reference.** The same alignment is run against the candidate reversed, pitch-mirrored, and both. These keep step sizes and held values but destroy real correspondence. A section must score more than 1.5 times the best decoy score, unless it covers at least 90% of both inputs with at least 95% agreement (symmetric material matches its own decoys). Such an exception is never labelled `stronger`.
 4. **Other gates.** A minimum number of distinct matched observations that grows with input size, 80% agreement, 60% observed frames, three pitch levels and four changes.
 5. **Evidence.** Per section: time spans, offset, time scale and its sampling resolution, coverage, agreement, pitch error, mismatch/skip/hold counts, score, `ambiguous`, `out_of_order` and a two-level `evidence_level`. Across sections: unmatched spans with a reason, and `possible_insertion` / `possible_deletion` / `possible_substitution`.
@@ -23,28 +23,38 @@ At most 600 observations per side, 8 sections, 24 search rounds and 5.4 million 
 Reproduce from `backend/`:
 
 ```bash
-python tests/section_benchmark.py 2000000
+python tests/section_benchmark.py 3000000
 ```
 
-These are seeded synthetic numbers, 200 trials per row. **They are not musical accuracy, and no rights-cleared recordings were available.** The 1.5 margin and the coverage exception were chosen on seed base 7000; the rows below are from seed base 2000000, run once on the final code. Counts are pairs reporting any match out of 200: v1 / sections-v1.
+These are seeded synthetic numbers, 200 trials per row. **They are not musical accuracy, and no rights-cleared recordings were available.** The 1.5 margin and the coverage exception were chosen on seed base 7000; the rows below are from seed base 3000000, run once on the final code. Counts are pairs reporting any match out of 200: v1 / sections-v1.
 
 | Unrelated pairs (false matches) | length 30 | length 120 | length 600 |
 |---|---|---|---|
 | Independent values, 24 levels | 0 / 0 | 0 / 0 | not run |
-| Independent values, 8 levels | 2 / 0 | 26 / 0 | not run |
-| Stepwise, 13 levels | 17 / 1 | 67 / 0 | not run |
-| Stepwise, 7 levels, held | 18 / 0 | 45 / 6 | 31 / 6 |
+| Independent values, 8 levels | 3 / 0 | 27 / 0 | not run |
+| Stepwise, 13 levels | 12 / 2 | 68 / 3 | not run |
+| Stepwise, 7 levels, held | 17 / 1 | 57 / 3 | 40 / 6 |
 
 | Planted 40-observation passage (detection) | 24 levels | 13-level stepwise |
 |---|---|---|
-| Unchanged | 200 / 200 | 200 / 198 |
-| ±30 cent jitter | 200 / 200 | 200 / 198 |
-| 15% dropout | 181 / 200 | 181 / 197 |
-| Tempo ×1.25 | 200 / 200 | 200 / 199 |
-| Tempo ×0.75 | 0 / 200 | 8 / 195 |
-| Tempo ×1.5, 10% dropout, ±20 cent jitter | 0 / 200 | 1 / 200 |
+| Unchanged | 200 / 200 | 200 / 200 |
+| ±30 cent jitter | 200 / 200 | 200 / 200 |
+| 15% dropout | 187 / 200 | 187 / 200 |
+| Tempo ×1.25 | 200 / 200 | 200 / 200 |
+| Tempo ×0.75 | 0 / 200 | 4 / 200 |
+| Tempo ×1.5, 10% dropout, ±20 cent jitter | 0 / 200 | 0 / 200 |
 
-In 7-level held stepwise material, a planted passage was detected as follows (v1 / sections-v1): 40 observations 194 / 159, 120 observations 200 / 199. The new engine is **less sensitive than v1** for short passages in such material, in exchange for fewer false matches.
+In 7-level held stepwise material, a planted passage was detected as follows (v1 / sections-v1): 40 observations 197 / 165, 120 observations 200 / 200. The new engine is **less sensitive than v1** for short passages in such material, in exchange for fewer false matches.
+
+**Structural claims.** A one-off check on seed base 7000 (200 trials, three unrelated 30-observation blocks; not part of the benchmark script) counted how often the expected claim appeared:
+
+| Edit | 24 levels | 13-level stepwise |
+|---|---|---|
+| Two blocks swapped (`out_of_order`) | 199 | 140 |
+| 10 observations inserted | 196 | 171 |
+| 10 observations deleted | 196 | 172 |
+
+Before the strict non-overlap rule, swapped blocks were reported in 200 and 185 trials. The difference is deliberately withheld where placements collide.
 
 Detection counts only whether anything was reported, not whether the spans were correct. Span placement is covered by a few unit tests, not measured.
 
@@ -61,12 +71,14 @@ One timing observation on the development container (Python 3.13): about 0.4 s f
 - Inputs where under 60% of frames in a passage have a pitch observation are rejected, even if identical.
 - All thresholds are heuristics. Nothing is a calibrated confidence.
 
-## Integration proposal for the Codex lead
+## Integration
 
-No shared contract, route or migration was changed.
+No shared contract, route or migration was changed. Entry point `compare_result_sections(source_payload, candidate_payload)` takes the same stored v1 payloads as `align_authorized_results`.
 
-- Entry point `compare_result_sections(source_payload, candidate_payload)` takes the same stored v1 payloads as `align_authorized_results`.
-- It must run inside the existing pattern in `comparison_service.compare_recordings`: authorized pair read, compute, re-read, and discard everything if either job changed.
-- Suggested: a separate opt-in route (for example `.../compare/{candidate_id}/sections`) with its own strict response model mirroring `SectionComparison`, leaving the v1 response unchanged.
-- Decide whether about 0.4 s of pure-Python CPU per request is acceptable on the hosted profile, or whether it belongs in a job.
-- Passage search still ranks with v1; changing that is a separate decision.
+Codex integration review decision (2027-01-02, [PR #98](https://github.com/rishabhp0125/echo-graph/pull/98)):
+
+- Later, a separate opt-in section endpoint using the existing authorized pair read, compute, re-read pattern. The v1 response stays unchanged.
+- The comparison stays internal until bounded execution and concurrency are tested. No public synchronous release on the strength of one timing observation.
+- No transposition work while this review is open.
+
+Passage search still ranks with v1; changing that is a separate decision.

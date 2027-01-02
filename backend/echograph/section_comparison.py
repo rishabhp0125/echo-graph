@@ -16,8 +16,8 @@ from statistics import median
 from .pitch_analysis import HOP_SAMPLES, SAMPLE_RATE, PitchAnalysis
 from .retrieval_index_contract import _pitch, descriptor_from_result
 from .section_alignment import (
-    DIAGONAL, HOLD_CANDIDATE, HOLD_SOURCE, SKIP_CANDIDATE, SKIP_SOURCE,
-    best_path, match_table, matches,
+    DIAGONAL, GAP, HOLD, HOLD_CANDIDATE, HOLD_SOURCE, MATCH, MISMATCH, SKIP_CANDIDATE,
+    SKIP_SOURCE, UNOBSERVED, best_path, match_table, matches,
 )
 from .temporal_alignment import TimeSpan, _diverse, _observations
 
@@ -40,6 +40,8 @@ _MIN_OBSERVED = 0.6
 _MIN_CHANGES = 4
 _CHANGE_CENTS = 100.0
 _SPLIT_RUN = 3
+# Longest partial overlap treated as chance agreement at a section edge.
+_EDGE_OVERLAP = 3
 _MIN_SCALE_MATCHES = 12
 _COMPARABLE_RATIO = 0.9
 _HOP_SECONDS = HOP_SAMPLES / SAMPLE_RATE
@@ -198,11 +200,41 @@ def _summarize(steps, table) -> _Found:
                     unobserved += 1
                 else:
                     mismatched += 1
-    score = len(pairs) * 4 - mismatched * 6 - unobserved * 2 - (skipped_source + skipped_candidate) * 4
+    # Same weights as best_path: a hold's second pair earns HOLD, not MATCH.
+    # Both held pairs are matches by construction.
+    score = (
+        len(pairs) * MATCH - held * (MATCH - HOLD) + mismatched * MISMATCH
+        + unobserved * UNOBSERVED + (skipped_source + skipped_candidate) * GAP
+    )
     return _Found(
         score, range(min(source), max(source) + 1), range(min(candidate), max(candidate) + 1),
         tuple(pairs), mismatched, unobserved, skipped_source, skipped_candidate, held,
     )
+
+
+def _trim_edges(piece, table, accepted):
+    """Give short edge overlaps to the earlier, stronger section.
+
+    The remainder is split and gated again, so it stands on its own evidence.
+    Repeats and longer partial overlaps are left as found.
+    """
+    for other in accepted:
+        for axis, taken in ((1, other.source), (2, other.candidate)):
+            if not piece:
+                return []
+            found = _summarize(piece, table)
+            own = found.source if axis == 1 else found.candidate
+            shared = min(own.stop, taken.stop) - max(own.start, taken.start)
+            if not (_partly_overlaps(own, taken) and shared <= _EDGE_OVERLAP):
+                continue
+            held = HOLD_SOURCE if axis == 1 else HOLD_CANDIDATE
+            if own.start >= taken.start:
+                piece = [s for s in piece if s[axis] - (s[0] == held) >= taken.stop]
+            else:
+                piece = [s for s in piece if s[axis] < taken.start]
+            parts = _split(piece, table)
+            piece = max(parts, key=len) if parts else []
+    return piece
 
 
 def _surrogates(values):
@@ -291,11 +323,14 @@ def _search(table, left, right, minimum, chance):
             score, steps = best_path(table, *blocked)
             if best is None or score > best[0]:
                 best = (score, steps, side)
-        if best is None or best[0] < minimum * 4:
+        if best is None or best[0] < minimum * MATCH:
             return accepted, truncated
         _, steps, side = best
         added = False
         for piece in _split(steps, table):
+            piece = _trim_edges(piece, table, accepted)
+            if not piece:
+                continue
             found = _summarize(piece, table)
             if not _supported(found, left, right, minimum, chance):
                 continue
@@ -341,19 +376,38 @@ def _shares(item: _Found, others) -> tuple[bool, bool]:
 
 
 def _order_chain(found: list[_Found]) -> set[int]:
-    """Heaviest order-preserving, non-reusing chain of sections."""
+    """Heaviest chain whose ranges are ordered and disjoint on both sides."""
     chains = []  # (weight, member indices), in source order
     for index in sorted(range(len(found)),
                         key=lambda k: (found[k].source.start, found[k].candidate.start)):
         item = found[index]
         best = (0, ())
         for weight, members in chains:
+            last = found[members[-1]]
             if (weight > best[0]
-                    and found[members[-1]].candidate.start < item.candidate.start
-                    and not any(_shares(item, [found[k] for k in members]))):
+                    and last.source.stop <= item.source.start
+                    and last.candidate.stop <= item.candidate.start):
                 best = (weight, members)
         chains.append((best[0] + len(item.pairs), best[1] + (index,)))
     return set(max(chains, key=lambda chain: chain[0])[1]) if chains else set()
+
+
+def _partly_overlaps(a: range, b: range) -> bool:
+    """Some shared positions, but too few to call either range a repeat."""
+    shared = min(a.stop, b.stop) - max(a.start, b.start)
+    return 0 < shared * 2 < min(len(a), len(b))
+
+
+def _competing(found: list[_Found]) -> set[int]:
+    """Sections whose placement partly collides with another on either side."""
+    return {
+        index for index, item in enumerate(found)
+        if any(
+            _partly_overlaps(item.source, other.source)
+            or _partly_overlaps(item.candidate, other.candidate)
+            for k, other in enumerate(found) if k != index
+        )
+    }
 
 
 def _relations(found: list[_Found], chain: set[int]):
@@ -369,7 +423,11 @@ def _relations(found: list[_Found], chain: set[int]):
             relations[index] = "repeated_in_source"
         else:
             primary.append(item)
-    moved = {k for k, r in enumerate(relations) if r == "matched" and k not in chain}
+    contested = _competing(found)
+    moved = {
+        k for k, r in enumerate(relations)
+        if r == "matched" and k not in chain and k not in contested
+    }
     return relations, moved
 
 
@@ -413,8 +471,8 @@ def _between(values, used, start: int, stop: int) -> range | None:
     return best
 
 
-def _classify_changes(found, members, sources, candidates, left, right):
-    chain = sorted((found[k] for k in members), key=lambda item: item.source.start)
+def _classify_changes(found, members, contested, sources, candidates, left, right):
+    chain = sorted(members, key=lambda k: found[k].source.start)
     used_source = bytearray(len(left))
     used_candidate = bytearray(len(right))
     for item in found:
@@ -423,7 +481,11 @@ def _classify_changes(found, members, sources, candidates, left, right):
         for k in item.candidate:
             used_candidate[k] = 1
     changes = []
-    for before, after in zip(chain, chain[1:]):
+    for first, second in zip(chain, chain[1:]):
+        # A gap beside an uncertain placement is not a supported change.
+        if first in contested or second in contested:
+            continue
+        before, after = found[first], found[second]
         a = _between(left, used_source, before.source.stop, after.source.start)
         b = _between(right, used_candidate, before.candidate.stop, after.candidate.start)
         if a is None and b is None:
@@ -465,6 +527,9 @@ def compare_pitch_sections(source: PitchAnalysis, candidate: PitchAnalysis) -> S
             if any(_shares(item, [prior])) and item.score >= prior.score * _COMPARABLE_RATIO:
                 ambiguous[index] = ambiguous[other] = True
 
+    contested = _competing(found)
+    for index in contested:
+        ambiguous[index] = True
     chain = _order_chain(found)
     relations, moved = _relations(found, chain)
     sections = []
@@ -500,7 +565,7 @@ def compare_pitch_sections(source: PitchAnalysis, candidate: PitchAnalysis) -> S
             _unmatched("source", source, left, [f.source for f in found], minimum)
             + _unmatched("candidate", candidate, right, [f.candidate for f in found], minimum)
         )
-        changes = _classify_changes(found, chain, source, candidate, left, right)
+        changes = _classify_changes(found, chain, contested, source, candidate, left, right)
     matched_source = {i for item in found for i, _ in item.pairs}
     matched_candidate = {j for item in found for _, j in item.pairs}
     return SectionComparison(

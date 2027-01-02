@@ -9,6 +9,7 @@ from section_fixtures import evidence, held, sequence, stretch
 from echograph import section_comparison as engine
 from echograph.audio_features import _extract_pcm
 from echograph.retrieval_features import DescriptorError
+from echograph.section_alignment import best_path, match_table
 from echograph.section_comparison import (
     COMPARISON_VERSION, MAX_CELLS, MAX_SECTIONS, compare_pitch_sections,
     compare_result_sections,
@@ -26,6 +27,12 @@ def compare(source, candidate):
 def frames(span):
     """First and last observation index covered by a span."""
     return round(span.start_seconds * 2), int(span.end_seconds * 2)
+
+
+def section(source, candidate):
+    """A constructed section whose observations pair up in order."""
+    pairs = tuple(zip(source, candidate))
+    return engine._Found(4 * len(pairs), source, candidate, pairs, 0, 0, 0, 0, 0)
 
 
 def payload(pitch, *, silent=False):
@@ -117,6 +124,52 @@ class SectionComparisonTests(unittest.TestCase):
         self.assertEqual(sum(s.out_of_order for s in result.sections), 1)
         self.assertTrue(all(s.relation == "matched" for s in result.sections))
         self.assertEqual(result.changes, ())
+
+    def test_evidence_score_equals_alignment_score_with_holds(self):
+        for source, candidate in (
+            ((0.0, 300.0, 700.0), (0.0, 300.0, 300.0, 700.0)),
+            ((0.0, 300.0, 300.0, 700.0), (0.0, 300.0, 700.0)),
+        ):
+            table = match_table(source, candidate)
+            score, steps = best_path(table, bytearray(len(source)), bytearray(len(candidate)))
+            self.assertEqual(score, 14)
+            self.assertEqual(engine._summarize(steps, table).score, score)
+
+    def test_partial_overlap_is_never_part_of_one_chain(self):
+        found = [section(range(0, 10), range(0, 10)), section(range(20, 30), range(9, 19))]
+        chain = engine._order_chain(found)
+        self.assertEqual(len(chain), 1)
+        self.assertEqual(engine._competing(found), {0, 1})
+        relations, moved = engine._relations(found, chain)
+        self.assertEqual((relations, moved), (["matched", "matched"], set()))
+
+    def test_partly_overlapping_sections_make_no_structural_claim(self):
+        values = sequence(1, 60)
+        for found in (
+            # Shared candidate material, in order and inverted.
+            [section(range(0, 10), range(0, 10)), section(range(20, 30), range(6, 16))],
+            [section(range(0, 10), range(12, 22)), section(range(20, 30), range(6, 16))],
+        ):
+            with mock.patch.object(engine, "_search", return_value=(found, False)):
+                result = compare(values, values)
+            self.assertEqual(len(result.sections), 2)
+            for item in result.sections:
+                self.assertTrue(item.ambiguous)
+                self.assertFalse(item.out_of_order)
+                self.assertEqual(item.evidence_level, "limited")
+            self.assertEqual(result.changes, ())
+
+    def test_short_edge_overlap_is_trimmed_from_the_later_section(self):
+        values = tuple(float(100 * i) for i in range(30))
+        table = match_table(values, values)
+        _, steps = best_path(table, bytearray(30), bytearray(30))
+        accepted = [section(range(0, 12), range(0, 12))]
+        trimmed = engine._summarize(
+            engine._trim_edges(list(steps[10:]), table, accepted), table)
+        self.assertEqual((trimmed.source, trimmed.candidate), (range(12, 30), range(12, 30)))
+        # A longer partial overlap is left for the ambiguity rules.
+        self.assertEqual(
+            engine._trim_edges(list(steps[7:]), table, accepted), list(steps[7:]))
 
     def test_short_low_variety_input_is_not_complete_by_chance(self):
         self.assert_abstained(
